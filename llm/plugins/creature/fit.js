@@ -376,18 +376,26 @@ export class RigFit {
 		}
 		// A forearm's roll shows in the hand's points: the hold moves to the hand,
 		// about the forearm, so the roll lands on the forearm, not the wrist. An
-		// arm straight at rest is no spine: its upper arm and forearm are no chain.
-		const freed = new Uint8Array(J);
+		// arm straight at rest is no spine — even when the finder stops at the
+		// wrist and tracks no fingers — and its upper arm's twist is seen as soon
+		// as the elbow bends, so neither is held.
+		const arm = new Uint8Array(J);
 		for (let j = 0; j < J; j++) {
 			if (!oneChild[j] || this.chainChild[j] >= 0) continue;
 			const c = children[j][0];
-			if (children[c].length < 2 || this.seenBelow[c] !== 2) continue;
-			this.twistHeld[j] = 0;
-			this.twistHeld[c] = 1;
-			freed[j] = 1;
-			for (let d = 0; d < 3; d++) this.twistAxis[c * 3 + d] = this.twistAxis[j * 3 + d];
+			const hand = children[c].length >= 2 || (children[c].length === 0 && rig.names.includes(partner(rig.names[j])) && partner(rig.names[j]) !== rig.names[j]);
+			if (!hand) continue;
+			arm[j] = 1;
+			if (children[c].length >= 2 && this.seenBelow[c] === 2) {
+				this.twistHeld[j] = 0;
+				this.twistHeld[c] = 1;
+				for (let d = 0; d < 3; d++) this.twistAxis[c * 3 + d] = this.twistAxis[j * 3 + d];
+			}
 		}
-		for (let j = 0; j < J; j++) if (this.chainChild[j] >= 0 && freed[this.chainChild[j]]) this.chainChild[j] = -1;
+		for (let j = 0; j < J; j++) {
+			if (this.chainChild[j] >= 0 && arm[this.chainChild[j]]) this.chainChild[j] = -1;
+			if (oneChild[j] && arm[children[j][0]] && this.seenBelow[children[j][0]] === 2) this.twistHeld[j] = 0;
+		}
 		// Feet: the leaves well below the root, and their parents.
 		const rootY = rig.positions[0][1], lowest = Math.min(...rig.positions.map((p) => p[1]));
 		const feet = new Set();

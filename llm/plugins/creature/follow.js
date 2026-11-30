@@ -115,6 +115,10 @@ export function followLimbs(rig, found, followed, camera, { markers = {}, report
 	alike.forEach((limbs, g) => { for (let j = 0; j < J; j++) if (limbs.includes(limb[j])) list[j] = g; });
 	const like = order.map((j) => order.filter((k) => k !== j && list[k] === list[j] && depth[k] === depth[j]));
 	const started = (j, k) => trail[0][j] && trail[0][k] && dist(trail[0][j].at, trail[0][k].at) <= piled;
+	const stackedAtStart = new Uint8Array(J);
+	order.forEach((j, n) => {
+		if (like[n].some((k) => started(j, k))) stackedAtStart[j] = 1;
+	});
 
 	const counts = { reads: 0, agreed: 0, unfollowed: 0, followed: 0, none: 0, taken: 0 };
 	const read = Array.from({ length: T }, () => new Array(J).fill(null));
@@ -123,7 +127,7 @@ export function followLimbs(rig, found, followed, camera, { markers = {}, report
 		// (or where it was followed to), the middle as found (or followed).
 		const place = (j) => {
 			if (j < 0) return null;
-			if (limb[j] >= 0) return read[t][j]?.at ?? trail[t][j]?.at ?? null;
+			if (limb[j] >= 0) return read[t][j]?.at ?? (!stackedAtStart[j] ? trail[t][j]?.at : null) ?? null;
 			const own = pointOf[j] >= 0 ? peaks[t][pointOf[j]][0] : null;
 			return own?.at ?? trail[t][j]?.at ?? null;
 		};
@@ -132,7 +136,21 @@ export function followLimbs(rig, found, followed, camera, { markers = {}, report
 			const up = place(rig.parents[j]), reach = REACH_SLACK * length(j) * scale + REACH * px;
 			const within = (q) => !up || dist(q, up) <= reach;
 			const mine = peaks[t][pointOf[j]], f = trail[t][j];
-			const agreed = f ? mine.filter((q) => dist(q.at, f.at) <= near && within(q.at)).sort((a, b) => b.score - a.score)[0] : null;
+			const piledNow = !!f && like[n].some((k) => trail[t][k] && dist(trail[t][k].at, f.at) <= piled);
+			if (mine[0] && (stackedAtStart[j] || (piledNow && !(dist(mine[0].at, f.at) <= near && within(mine[0].at))))) {
+				read[t][j] = { at: mine[0].at, score: mine[0].score, first: true, alt: mine[1] ?? null };
+				counts.unfollowed++;
+				return;
+			}
+			const ownAgreed = f ? mine.filter((q) => dist(q.at, f.at) <= near && within(q.at)).sort((a, b) => b.score - a.score)[0] : null;
+			const swappedAgreed = !ownAgreed && f && mine[0]
+				? like[n]
+					.filter((k) => trail[t][k] && dist(f.at, trail[t][k].at) > near && dist(mine[0].at, trail[t][k].at) <= near)
+					.flatMap((k) => peaks[t][pointOf[k]])
+					.filter((q) => dist(q.at, f.at) <= near && within(q.at))
+					.sort((a, b) => b.score - a.score)[0]
+				: null;
+			const agreed = ownAgreed ?? swappedAgreed;
 			const first = mine[0];
 			const taken = !!first && first !== agreed && like[n].some((k) => trail[t][k] && dist(trail[t][k].at, first.at) <= near);
 			if (taken) counts.taken++;
@@ -162,7 +180,7 @@ export function followLimbs(rig, found, followed, camera, { markers = {}, report
 	const round = (q) => [Math.round(q[0] * 100) / 100, Math.round(q[1] * 100) / 100];
 	const kept = (t, p) => !(rides[p] >= 0 && limb[rides[p]] >= 0 && !read[t][rides[p]]?.first);
 	const first = (t, p) => (jointOf[p] >= 0 && limb[jointOf[p]] >= 0 ? read[t][jointOf[p]] : kept(t, p) ? peaks[t][p][0] ?? null : null);
-	const second = (t, p) => (jointOf[p] >= 0 && limb[jointOf[p]] >= 0 ? null : kept(t, p) ? peaks[t][p][1] ?? null : null);
+	const second = (t, p) => (jointOf[p] >= 0 && limb[jointOf[p]] >= 0 ? read[t][jointOf[p]]?.alt ?? null : kept(t, p) ? peaks[t][p][1] ?? null : null);
 	const rows = (frames, pick) => ({
 		tracks: frames.map((t) => found.points.map((_, p) => { const q = pick(t, p); return q ? round(q.at) : null; })),
 		scores: frames.map((t) => found.points.map((_, p) => { const q = pick(t, p); return q ? Math.round(q.score * 1000) / 1000 : null; })),

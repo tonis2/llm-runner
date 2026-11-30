@@ -170,12 +170,13 @@ export function peaks(scores, j, J, gw, gh, { second = 0.15 } = {}) {
 	const s = (x, y) => scores[(y * gw + x) * J + j];
 	// Along one axis: the parabola's vertex from the summed differences.
 	const vertex = (num, den) => (den > 1e-6 ? Math.max(-0.5, Math.min(0.5, num / (2 * den))) : 0);
-	const around = (b, r) => {
-		const bx = b % gw, by = Math.floor(b / gw);
+	const r = Math.max(2, Math.round(gw / 16));
+	const around = (b, rad) => {
+		const bx = b % gw, by = Math.floor(b / gw), ri = Math.ceil(rad), r2 = rad * rad;
 		let mass = 0;
-		for (let y = Math.max(0, by - 2); y <= Math.min(gh - 1, by + 2); y++) {
-			for (let x = Math.max(0, bx - 2); x <= Math.min(gw - 1, bx + 2); x++) {
-				if ((x - bx) ** 2 + (y - by) ** 2 <= r * r) mass += p[y * gw + x];
+		for (let y = Math.max(0, by - ri); y <= Math.min(gh - 1, by + ri); y++) {
+			for (let x = Math.max(0, bx - ri); x <= Math.min(gw - 1, bx + ri); x++) {
+				if ((x - bx) ** 2 + (y - by) ** 2 <= r2) mass += p[y * gw + x];
 			}
 		}
 		let dx = 0, dy = 0;
@@ -207,15 +208,15 @@ export function peaks(scores, j, J, gw, gh, { second = 0.15 } = {}) {
 	};
 	let best = 0;
 	for (let n = 1; n < N; n++) if (p[n] > p[best]) best = n;
-	const out = [around(best, 2)];
-	const bx = best % gw, by = Math.floor(best / gw);
+	const out = [around(best, r)];
+	const bx = best % gw, by = Math.floor(best / gw), minSep2 = (r + 1) ** 2;
 	let next = -1;
 	for (let n = 0; n < N; n++) {
-		if ((n % gw - bx) ** 2 + (Math.floor(n / gw) - by) ** 2 < 9) continue;
+		if ((n % gw - bx) ** 2 + (Math.floor(n / gw) - by) ** 2 < minSep2) continue;
 		if ((next < 0 || p[n] > p[next]) && crest(n)) next = n;
 	}
 	if (next >= 0) {
-		const q = around(next, 2);
+		const q = around(next, r);
 		if (q.mass >= second) out.push(q);
 	}
 	return out;
