@@ -150,7 +150,7 @@ export async function runGraph(graph, { targets = null, label = '', show = true 
 					current = e.node;
 					if (show) app.nodeState[e.node] = 'running';
 					app.progress = { node: e.node, step: 0, total: 0 };
-					say(`running ${e.node}…`);
+					say(e.seed !== undefined ? `running ${e.node} (seed ${e.seed})…` : `running ${e.node}…`);
 				} else if (e.done) {
 					if (show) app.nodeState[e.node] = 'done';
 					app.progress = null;

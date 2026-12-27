@@ -165,7 +165,8 @@ defineNodes('flux', {
 			const t2 = llm.now();
 			const nImg = latentH * latentW;
 			const schedule = sigmas(steps, nImg, init ? strength : 1);
-			const x = noise(dit.config.patchDim * nImg, seed);
+			const s = seed < 0 ? llm.randomSeed() : seed;
+			const x = noise(dit.config.patchDim * nImg, s);
 			if (init) {
 				const s0 = schedule[0];
 				for (let i = 0; i < x.length; i++) x[i] = s0 * x[i] + (1 - s0) * init.data[i];

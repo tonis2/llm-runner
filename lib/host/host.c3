@@ -30,6 +30,7 @@ import fastjs::js::opt;
 import image;
 import image::png;
 import image::mp4;
+import libc;
 import std::io;
 import std::io::file;
 import std::io::file::mmap;
@@ -37,7 +38,9 @@ import std::io::path;
 import std::sort;
 import std::core::mem;
 import std::collections::list;
+import std::time;
 import std::time::clock;
+import std::math::random;
 import std::encoding::base64;
 
 <*
@@ -45,7 +48,7 @@ import std::encoding::base64;
  (`host`); raise this when a verb is added or changes, so a newer core is
  refused with a reason instead of failing on a missing verb.
 *>
-const int API = 4;
+const int API = 5;
 
 // --- Handle tables ---------------------------------------------------------------
 
@@ -67,6 +70,8 @@ struct TokenizerSlot
 List{ModelSlot} models;
 List{TokenizerSlot} tokenizers;
 Clock started;
+random::Sfc64Random seed_rng;
+bool seed_rng_ready;
 
 // The video `videoFrame` last read, kept open so frames in order decode on.
 mp4::Video video;
@@ -88,6 +93,7 @@ void* print_context;
 fn void? install(three::JsRuntime* runtime)
 {
 	started = clock::now();
+	init_seed_rng();
 	models.init(mem, 4);
 	tokenizers.init(mem, 2);
 
@@ -100,6 +106,7 @@ fn void? install(three::JsRuntime* runtime)
 	js.@bind(host, "readBytes", &js_read_bytes, runtime)!;
 	js.@bind(host, "readRange", &js_read_range, runtime)!;
 	js.@bind(host, "fileSize", &js_file_size, runtime)!;
+	js.@bind(host, "fileStamp", &js_file_stamp, runtime)!;
 	js.@bind(host, "writeBytes", &js_write_bytes, runtime)!;
 	js.@bind(host, "exists", &js_exists, runtime)!;
 	js.@bind(host, "listDir", &js_list_dir, runtime)!;
@@ -121,6 +128,7 @@ fn void? install(three::JsRuntime* runtime)
 	js.@bind(host, "detokenize", &js_detokenize, runtime)!;
 
 	js.@bind(host, "randomNormal", &js_random_normal, runtime)!;
+	js.@bind(host, "randomSeed", &js_random_seed, runtime)!;
 	js.@bind(host, "imageLoad", &js_image_load, runtime)!;
 	js.@bind(host, "imageDecode", &js_image_decode, runtime)!;
 	js.@bind(host, "videoInfo", &js_video_info, runtime)!;
@@ -339,6 +347,32 @@ fn js::Value? js_read_range(js::Engine* js, String path, double offset_number, d
  `fileSize(path)` - the size of a file in bytes, or -1 when it cannot be read.
 *>
 fn double js_file_size(String path) => (double)(file::get_size(path) ?? -1);
+
+<*
+ `fileStamp(path)` - size and modification time of a regular file, for cache
+ invalidation when a file is overwritten in place; "" when missing or a directory.
+*>
+fn String js_file_stamp(String path)
+{
+	if (path.len == 0) return "";
+	$switch:
+		$case env::LINUX || env::ANDROID:
+			libc::Stat st;
+			if (libc::stat(path.zstr_tcopy(), &st) != 0) return "";
+			if (((uint)st.st_mode & (uint)libc::S_IFMT) != (uint)libc::S_IFREG) return "";
+			return string::tformat("%d:%d.%09d", (long)st.st_size, (long)st.st_mtime, (long)st.st_mtime_nsec);
+		$case env::DARWIN:
+			libc::Stat st;
+			if (libc::stat(path.zstr_tcopy(), &st) != 0) return "";
+			if (((uint)st.st_mode & (uint)libc::S_IFMT) != (uint)libc::S_IFREG) return "";
+			return string::tformat("%d:%d.%09d", (long)st.st_size, (long)st.st_mtimespec.s, (long)st.st_mtimespec.ns);
+		$default:
+			long? size = file::get_size(path);
+			if (catch size) return "";
+			Time mtime = file::last_modified(path) ?? (Time)0;
+			return string::tformat("%d:%d", size, (long)mtime);
+	$endswitch
+}
 
 fn void? js_write_bytes(js::Engine* js, String path, char[] data)
 {
@@ -865,6 +899,24 @@ fn String js_detokenize(TokenizerRef tokenizer, char[] id_bytes)
 }
 
 // --- Noise -----------------------------------------------------------------------
+
+fn void init_seed_rng() @local
+{
+	char[32] ent = random::entropy();
+	ulong now = (ulong)time::now();
+	for (usz i = 0; i < 8; i++) ent[i] ^= (char)(now >> (i * 8));
+	seed_rng.set_seed(&ent);
+	seed_rng_ready = true;
+}
+
+<*
+ `randomSeed()` - a fresh non-negative 31-bit seed from an entropy-seeded RNG.
+*>
+fn double js_random_seed()
+{
+	if (!seed_rng_ready) init_seed_rng();
+	return (double)((uint)seed_rng.next_long() & 0x7fffffff);
+}
 
 <*
  `randomNormal(count, seed)` - the Gaussian noise the C3 pipelines drew for a

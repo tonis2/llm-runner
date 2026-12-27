@@ -3,7 +3,9 @@
 // random seed beside `seed`), a path with a file picker, and text - a box of
 // lines when the input is multi-line.
 
+import { llm } from '/core/llm.js';
 import { app, safe } from './app.js';
+import { THEME } from './theme.js';
 
 const { Row, TextField, Select, Checkbox, Button } = three.ui;
 
@@ -11,6 +13,7 @@ const { Row, TextField, Select, Checkbox, Button } = three.ui;
 // holds ("-", "0.", "1.50"), by node and input, with the value it held then,
 // so the field keeps showing it until the value changes.
 const drafts = new Map();
+const lastFixedSeeds = new Map();
 
 function draftText(draftKey, v) {
 	const d = drafts.get(draftKey);
@@ -27,8 +30,8 @@ export function editor(n, input, { key, width, height = 0, textSize = 12 }) {
 	const draftKey = `${n.id}:${input.name}`;
 	const side = Math.round(textSize * 2.1); // a square button beside a field
 	const gap = Math.max(2, Math.round(textSize / 3));
-	const button = (label, onClick) => new Button(label, safe(onClick), {
-		key: `${key}:button`, size: [side, height || side], textSize,
+	const button = (label, onClick, extra = {}) => new Button(label, safe(onClick), {
+		key: `${key}:button`, size: [side, height || side], textSize, ...extra,
 	});
 
 	switch (input.type) {
@@ -43,10 +46,12 @@ export function editor(n, input, { key, width, height = 0, textSize = 12 }) {
 		case 'INT':
 		case 'FLOAT': {
 			const seed = input.name === 'seed';
+			const auto = seed && typeof v === 'number' && v < 0;
+			const autoW = Math.round(textSize * 3.8);
 			const field = new TextField({
 				key,
 				text: draftText(draftKey, v),
-				size: [seed ? width - side - gap : width, 0],
+				size: [seed ? width - side - autoW - 2 * gap : width, 0],
 				textSize,
 				onChange: safe((t) => {
 					const x = Number(t);
@@ -62,10 +67,27 @@ export function editor(n, input, { key, width, height = 0, textSize = 12 }) {
 				}),
 			});
 			if (!seed) return field;
-			return new Row({ gap, cross: 'center' }, field, button('↻', () => {
-				drafts.delete(draftKey);
-				set(Math.floor(Math.random() * 2 ** 31));
-			}));
+			return new Row({ gap, cross: 'center' }, field,
+				button('↻', () => {
+					drafts.delete(draftKey);
+					const next = llm.randomSeed();
+					lastFixedSeeds.set(draftKey, next);
+					set(next);
+				}),
+				button('Auto', () => {
+					drafts.delete(draftKey);
+					if (auto) {
+						set(lastFixedSeeds.get(draftKey) ?? llm.randomSeed());
+					} else {
+						lastFixedSeeds.set(draftKey, v);
+						set(-1);
+					}
+				}, {
+					key: `${key}:auto`,
+					size: [autoW, height || side],
+					...(auto ? { color: THEME.accent } : {}),
+				}),
+			);
 		}
 		case 'PATH':
 			return new Row({ gap, cross: 'center' },

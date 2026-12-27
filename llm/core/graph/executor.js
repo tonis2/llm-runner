@@ -174,6 +174,7 @@ export class Executor {
 			const values = {};
 			const wired = {};
 			const parts = [n.type];
+			let randomSeed;
 			for (const input of def.inputs) {
 				const where = `${id}.${input.name}`;
 				const ws = n.wires[input.name];
@@ -203,9 +204,18 @@ export class Executor {
 					throw new Error(`${where} is a ${input.type}: wire it from a node that makes one`);
 				}
 				values[input.name] = coerce(input, v, where);
-				parts.push(`${input.name}=${keyText(values[input.name])}`);
+				if (input.name === 'seed' && input.type === 'INT' && values[input.name] < 0) {
+					values[input.name] = llm.randomSeed();
+					randomSeed = values[input.name];
+				}
+				let part = `${input.name}=${keyText(values[input.name])}`;
+				if (input.type === 'PATH' && typeof values[input.name] === 'string' && values[input.name].length > 0) {
+					const stamp = llm.fileStamp(values[input.name]);
+					if (stamp) part += `@${stamp}`;
+				}
+				parts.push(part);
 			}
-			plan.set(id, { def, values, wired, key: hash(parts.join('|')) });
+			plan.set(id, { def, values, wired, randomSeed, key: hash(parts.join('|')) });
 		}
 
 		// Results of another graph, or of settings since changed, go first - a
@@ -265,7 +275,8 @@ export class Executor {
 						},
 					};
 					const t0 = llm.now();
-					if (onProgress) onProgress({ node: id, start: true });
+					if (p.randomSeed !== undefined) this.log(`  [${id}] seed ${p.randomSeed}`);
+					if (onProgress) onProgress({ node: id, start: true, ...(p.randomSeed !== undefined ? { seed: p.randomSeed } : {}) });
 					try {
 						outputs = (await p.def.run(inputs, ctx)) ?? {};
 					} catch (e) {

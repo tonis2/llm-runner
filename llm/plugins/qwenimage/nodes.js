@@ -141,6 +141,25 @@ async function encodePrompt(encoder, prompt, vision, images, resolution) {
 	}
 }
 
+// Mix the reference image latent(s) into `seed` so chained edits never reuse
+// the exact starting noise x0 that generated the input image.
+export function mixRefSeed(seed, refs) {
+	let h = (seed ^ 0x811c9dc5) >>> 0;
+	for (const r of refs) {
+		h = Math.imul(h ^ r.w, 16777619) >>> 0;
+		h = Math.imul(h ^ r.h, 16777619) >>> 0;
+		const u32 = new Uint32Array(r.data.buffer, r.data.byteOffset, r.data.length);
+		for (let i = 0; i < u32.length; i++) h = Math.imul(h ^ u32[i], 16777619) >>> 0;
+	}
+	h ^= h >>> 16;
+	h = Math.imul(h, 0x85ebca6b) >>> 0;
+	h ^= h >>> 13;
+	h = Math.imul(h, 0xc2b2ae35) >>> 0;
+	h ^= h >>> 16;
+	h = h >>> 0;
+	return h === (seed >>> 0) ? (h + 1) >>> 0 : h;
+}
+
 defineNodes('qwenimage', {
 	'qwenimage.load': {
 		title: 'Qwen-Image DiT',
@@ -201,7 +220,7 @@ defineNodes('qwenimage', {
 	'qwenimage.sample': {
 		title: 'Qwen-Image sampler',
 		category: 'sampling',
-		description: 'Flow-matching Euler steps (40 is what Qwen recommends), with true CFG when cfg > 1 (against the empty prompt when no negative is wired in). `cfg_rescale` keeps each guided token at the length of the prompt\'s own prediction, which lets a high cfg steer harder without burning; off, guidance is plain linear, as diffusers\' Qwen-Image 2.1 pipeline runs it. With a latent it is img2img. A prompt with images needs the VAE to encode them; a width or height of 0 then takes the last image\'s.',
+		description: 'Flow-matching Euler steps (40 is what Qwen recommends), with true CFG when cfg > 1 (against the empty prompt when no negative is wired in). `cfg_rescale` keeps each guided token at the length of the prompt\'s own prediction, which lets a high cfg steer harder without burning; off, guidance is plain linear, as diffusers\' Qwen-Image 2.1 pipeline runs it. With a latent it is img2img. A prompt with images needs the VAE to encode them; a width or height of 0 then takes the last image\'s. Reference edits mix the reference latent into the seed so chained edits stay clean; `seed` -1 picks a random seed per run.',
 		inputs: {
 			positive: 'CONDITIONING',
 			negative: 'CONDITIONING?',
@@ -271,7 +290,9 @@ defineNodes('qwenimage', {
 				const count = dit.channels * latentH * latentW;
 				const sched = sigmas(steps, latentH * latentW, init ? strength : 1);
 				const n = sched.length - 1;
-				const x0 = llm.randomNormal(count, seed);
+				const baseSeed = seed < 0 ? llm.randomSeed() : seed;
+				const noiseSeed = condRefs.length > 0 ? mixRefSeed(baseSeed, condRefs) : baseSeed;
+				const x0 = llm.randomNormal(count, noiseSeed);
 				if (init) {
 					const s0 = sched[0];
 					for (let i = 0; i < count; i++) x0[i] = s0 * x0[i] + (1 - s0) * init.data[i];

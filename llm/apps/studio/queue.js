@@ -355,7 +355,7 @@ export class QueuePanel extends three.Widget {
 				? item.error ?? 'failed'
 				: item.status === 'done' && item.outputs.length
 					? `→ ${item.outputs[0].split('/').pop()}`
-					: [names, item.seed !== null ? `seed ${item.seed}` : ''].filter(Boolean).join(' · ');
+					: [names, item.seed !== null ? (item.seed < 0 ? 'seed auto' : `seed ${item.seed}`) : ''].filter(Boolean).join(' · ');
 			ops.push({ op: 'text', at: [tx, y + 43], text: clip(last, tw, 10), size: 10, color: item.status === 'error' ? THEME.error : THEME.dim });
 		});
 		return ops;

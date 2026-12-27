@@ -209,6 +209,7 @@ export const llm = {
 		globalThis.__llm_job_output(name, bytes instanceof Uint8Array ? bytes : asBytes(bytes));
 	},
 	exists(path) { return H.exists(path); },
+	fileStamp(path) { return H.fileStamp(path); },
 	// A directory's entries, [{ name, dir }], sorted by name (none when it is missing).
 	listDir(path) { return H.listDir(path); },
 	makeDir(path) { H.makeDir(path); },
@@ -222,6 +223,7 @@ export const llm = {
 
 	// Gaussian noise for a seed — the same numbers the C3 pipelines drew.
 	randomNormal(count, seed) { return H.randomNormal(count, seed); },
+	randomSeed() { return H.randomSeed(); },
 
 	image,
 	video,

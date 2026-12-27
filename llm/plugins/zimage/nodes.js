@@ -133,7 +133,8 @@ defineNodes('zimage', {
 			const t2 = llm.now();
 			const sched = sigmas(steps, init ? strength : 1);
 			const count = dit.channels * latentH * latentW;
-			const x0 = llm.randomNormal(count, seed);
+			const s = seed < 0 ? llm.randomSeed() : seed;
+			const x0 = llm.randomNormal(count, s);
 			if (init) {
 				// x = sigma * noise + (1 - sigma) * image, at the first sigma.
 				const s0 = sched[0];
