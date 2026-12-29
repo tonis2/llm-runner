@@ -153,7 +153,11 @@ fn void? Job.start(&self, three::Renderer* renderer, String plugin, String confi
 	self.open = true;
 	active = self;
 	self.runtime.script_budget_ns = 0;
-	self.runtime.set_assets_root(plugins_root);
+	@pool()
+	{
+		String abs_plugins = three::from_working_directory(plugins_root, tmem) ?? plugins_root;
+		self.runtime.modules.set_root(abs_plugins);
+	};
 	host::print_hook = &job_print;
 	host::print_context = self;
 	js::Engine* js = self.runtime.js;

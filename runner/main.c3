@@ -199,6 +199,15 @@ fn void report(three::RunResult* r, String what)
 	}
 }
 
+fn void set_module_root(three::JsRuntime* runtime, String root)
+{
+	@pool()
+	{
+		String abs = three::from_working_directory(root, tmem) ?? root;
+		runtime.modules.set_root(abs);
+	};
+}
+
 <*
  The studio: a window, the engine's frame loop, and `apps/studio/main.js` booted in it
  as a game. What the headless modes do by hand - the verbs, the settings, no
@@ -220,14 +229,17 @@ fn int run_ui(Options* o)
 	io::printfn("llm-runner: %s", ((ZString)&engine.renderer.gpu.limits.device_name).str_view());
 	defer host::shutdown();
 
-	String entry = o.entry.len > 0 ? o.entry : string::tformat("%s/apps/studio/main.js", o.plugins);
+	String entry = string::tformat("%s/apps/studio/main.js", o.plugins);
+	if (o.entry.len > 0)
+	{
+		String rel = string::tformat("%s/%s", o.plugins, o.entry);
+		entry = !file::is_file(o.entry) && file::is_file(rel) ? rel : o.entry;
+	}
 	if (catch err = three::live(
 		&engine.renderer,
 		engine.viewer(),
 		0,
-		assets: o.plugins,
-		boot: false,
-		entry_module: entry,
+		scripts: { entry },
 		setup: &ui_setup,
 		memory_limit: 0))
 	{
@@ -240,9 +252,7 @@ fn int run_ui(Options* o)
 fn void ui_setup(three::JsRuntime* runtime)
 {
 	runtime.script_budget_ns = 0;
-	// Plugins are trusted code with the disk; the studio's file pickers go
-	// wherever the models are.
-	runtime.browse_anywhere = true;
+	set_module_root(runtime, ui_options.plugins);
 	host::shutdown();
 	if (catch host::install(runtime))
 	{
@@ -315,7 +325,7 @@ fn int main(String[] args)
 				root = ".";
 			}
 		}
-		runtime.set_assets_root(root);
+		set_module_root(&runtime, root);
 		three::RunResult setup = runtime.run(config_script(&o), "config");
 		defer setup.free();
 		three::RunResult result = runtime.run_module(specifier);
@@ -325,7 +335,7 @@ fn int main(String[] args)
 		return result.ok ? 0 : 1;
 	}
 
-	runtime.set_assets_root(o.plugins);
+	set_module_root(&runtime, o.plugins);
 	three::RunResult setup = runtime.run(config_script(&o), "config");
 	defer setup.free();
 	if (!setup.ok)

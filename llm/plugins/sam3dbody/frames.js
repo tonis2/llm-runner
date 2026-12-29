@@ -156,15 +156,8 @@ export function detectSubjectBox(frames, width, height) {
 			let maxDiff = 0;
 			const o0 = p * c0;
 			for (let c = 0; c < 3; c++) {
-				for (let t = 0; t < n; t++) {
-					const v = raw[t][p * chans[t] + c];
-					let j = t;
-					while (j > 0 && vals[j - 1] > v) {
-						vals[j] = vals[j - 1];
-						j--;
-					}
-					vals[j] = v;
-				}
+				for (let t = 0; t < n; t++) vals[t] = raw[t][p * chans[t] + c];
+				vals.sort();
 				const med = (n & 1) ? vals[mid] : Math.round((vals[mid - 1] + vals[mid]) * 0.5);
 				const d = Math.abs(f0[o0 + c] - med);
 				if (d > maxDiff) maxDiff = d;
