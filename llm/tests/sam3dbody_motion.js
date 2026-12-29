@@ -18,7 +18,7 @@ import { forward, mul, axisAngle } from '/core/motion/rotation.js';
 import { MHR, JOINTS, MODEL_PARAMS } from '/plugins/sam3dbody/mhr.js';
 import { MotionSkeleton, PROPORTIONS } from '/plugins/sam3dbody/skeleton.js';
 import { assembleMotion } from '/plugins/sam3dbody/motion.js';
-import { holdHands } from '/plugins/sam3dbody/frames.js';
+import { holdHands, detectSubjectBox } from '/plugins/sam3dbody/frames.js';
 import { cleanUpMotion } from '/core/motion/cleanup.js';
 import { motionBvh } from '/core/motion/bvh.js';
 
@@ -160,6 +160,53 @@ function worst(a, b) {
 	const got2 = posed2.map((r) => Array.from(r.params));
 	const want2 = [[0, 1], [10, 11], [20, 21], [20, 21], [20, 21], [50, 51]];
 	check(JSON.stringify(got2) === JSON.stringify(want2) && c[0].blended === 1 && c[0].held === 2, `hand stride 2: a one-frame gap blended, a two-frame gap held (${c[0].blended} blended, ${c[0].held} held)`);
+}
+
+// 7. Subject auto-bbox detection (temporal median diff, uniform backdrop, cluttered reject).
+{
+	const W = 160, H = 90;
+	const fillRect = (buf, x0, y0, x1, y1, rgb) => {
+		for (let y = Math.max(0, y0); y < Math.min(H, y1); y++) {
+			for (let x = Math.max(0, x0); x < Math.min(W, x1); x++) {
+				const o = (y * W + x) * 3;
+				buf[o] = rgb[0]; buf[o + 1] = rgb[1]; buf[o + 2] = rgb[2];
+			}
+		}
+	};
+	// Off-center moving figure on a horizontal gradient backdrop (Path A).
+	const moving = Array.from({ length: 6 }, (_, f) => {
+		const buf = new Uint8Array(W * H * 3);
+		for (let y = 0; y < H; y++) {
+			for (let x = 0; x < W; x++) {
+				const o = (y * W + x) * 3;
+				const v = 180 + Math.round((x / W) * 60);
+				buf[o] = v; buf[o + 1] = v; buf[o + 2] = v;
+			}
+		}
+		const cx = 24 + f * 20;
+		fillRect(buf, cx, 20, cx + 18, 70, [30, 40, 60]);
+		return buf;
+	});
+	const bMove = detectSubjectBox(moving, W, H);
+	check(!!bMove && bMove[0] < 24 && bMove[2] > 42 && bMove[2] < 60 && bMove[1] < 20 && bMove[3] > 70,
+		`auto-bbox tracks off-center moving figure (${bMove ? bMove.map((v) => Math.round(v)).join(',') : 'null'})`);
+
+	// Stationary figure on a uniform studio backdrop (Path B).
+	const staticStudio = Array.from({ length: 4 }, () => {
+		const buf = new Uint8Array(W * H * 3);
+		buf.fill(225);
+		fillRect(buf, 70, 18, 90, 72, [40, 50, 90]);
+		return buf;
+	});
+	const bStatic = detectSubjectBox(staticStudio, W, H);
+	check(!!bStatic && bStatic[0] < 70 && bStatic[2] > 90 && bStatic[1] < 18 && bStatic[3] > 72,
+		`auto-bbox finds stationary figure on uniform backdrop (${bStatic ? bStatic.map((v) => Math.round(v)).join(',') : 'null'})`);
+
+	// Cluttered stationary noise -> inconclusive (null).
+	const clutter = new Uint8Array(W * H * 3);
+	for (let i = 0; i < clutter.length; i++) clutter[i] = Math.floor((random() + 0.5) * 255);
+	const bClutter = detectSubjectBox([clutter, clutter, clutter, clutter], W, H);
+	check(bClutter === null, `auto-bbox returns null on cluttered stationary noise (${bClutter})`);
 }
 
 mhr.close();
