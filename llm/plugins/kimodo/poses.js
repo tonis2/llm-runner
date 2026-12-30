@@ -29,16 +29,15 @@
 //
 // A joint the rig does not name is filled in rather than left free - the model
 // holds a whole-body keyframe far better than one with holes (a head with its
-// neck and eyes free drifts a quarter of a metre off its own constraint). It is
-// carried rigidly by the nearest bone the rig does pose: the span from its
-// placed ancestor to its first named descendant, or its parent's own bone for
-// a leaf (jaw, eyes, finger ends). That bone's swing carries no twist, so a
-// filled joint follows the bend and not the roll.
+// neck and eyes free drifts a quarter of a metre off its own constraint). It
+// inherits its parent's turn (swung toward its first named descendant when one
+// lies below), and placed positions are rebuilt via FK from the derived turns
+// so diffusion and cleanup agree on the exact same skeleton pose.
 //
 // The rig is taken as facing +Z, Y up - glTF's convention and Kimodo's. A
 // caller whose rig faces elsewhere turns its points about the hips first.
 
-import { IDENTITY, sub, add, length, cross, normalized, mul, conjugate, rotate, between, fromAxes } from '/core/motion/rotation.js';
+import { IDENTITY, sub, add, length, cross, normalized, mul, conjugate, unit, rotate, between, fromAxes, forward } from '/core/motion/rotation.js';
 
 const scale = (std) => Math.sqrt(std * std + 1e-5);
 
@@ -52,21 +51,20 @@ export function restPositions(skeleton) {
 	return out;
 }
 
-// `v` turned by the shortest rotation carrying direction `from` onto `to`.
-const swing = (v, from, to) => rotate(between(from, to), v);
-
 // Upstream's compute_heading_angle: the facing, from the right hip to the left.
 export function headingOf(right, left) {
 	const d = sub(right, left);
 	return Math.atan2(d[2], -d[0]);
 }
 
-// The first joint under `j` (depth first) the pose has placed, or -1.
-function firstNamedBelow(skeleton, j, at) {
+// `j` itself if named in `raw`, otherwise the first named joint under `j`
+// (depth first), or -1.
+function firstNamedAtOrBelow(skeleton, j, raw) {
+	if (raw[j]) return j;
 	for (let c = j + 1; c < skeleton.parents.length; c++) {
 		let a = skeleton.parents[c];
 		while (a > j) a = skeleton.parents[a];
-		if (a === j && at[c]) return c;
+		if (a === j && raw[c]) return c;
 	}
 	return -1;
 }
@@ -83,40 +81,93 @@ function effectorsOf(key, skeleton) {
 	return known.length > 0 ? known : null;
 }
 
+function frame(u, v) {
+	const z = cross(u, v);
+	if (length(z) < 1e-6 * length(u) * length(v)) return null;
+	const x = normalized(u), zz = normalized(z);
+	return fromAxes(x, cross(zz, x), zz);
+}
+
+// Choose the best-conditioned rest axes spanning `j`'s target joints. With
+// three or more non-zero targets, prefer a central joint paired with the
+// difference between a symmetric, orthogonal pair (e.g. neck vs left-right
+// shoulders) so differing rig proportions do not twist the frame.
+function bestChildAxes(j, targets, rest) {
+	const nz = targets.filter((c) => length(sub(rest[c], rest[j])) > 1e-6);
+	if (nz.length >= 3) {
+		let best = null, bestScore = -1;
+		for (let ci = 0; ci < nz.length; ci++) {
+			const c = nz[ci];
+			const u = sub(rest[c], rest[j]);
+			const lu = length(u);
+			for (let i = 0; i < nz.length; i++) {
+				if (i === ci) continue;
+				for (let k = i + 1; k < nz.length; k++) {
+					if (k === ci) continue;
+					const a = nz[i], b = nz[k];
+					const v = sub(rest[a], rest[b]);
+					const lv = length(v);
+					if (lv < 1e-6) continue;
+					const la = length(sub(rest[a], rest[j])), lb = length(sub(rest[b], rest[j]));
+					const score = (length(cross(u, v)) / (lu * lv)) * (Math.min(la, lb) / Math.max(la, lb));
+					if (score > bestScore) {
+						bestScore = score;
+						best = { type: 'triple', c, a, b };
+					}
+				}
+			}
+		}
+		if (best) return best;
+	}
+	if (nz.length >= 2) {
+		let best = null, bestScore = -1;
+		for (let i = 0; i < nz.length; i++) {
+			for (let k = i + 1; k < nz.length; k++) {
+				const a = nz[i], b = nz[k];
+				const ua = sub(rest[a], rest[j]), ub = sub(rest[b], rest[j]);
+				const la = length(ua), lb = length(ub);
+				const sinA = length(cross(ua, ub)) / (la * lb);
+				if (sinA > bestScore) {
+					bestScore = sinA;
+					best = la >= lb ? { type: 'pair', a, b } : { type: 'pair', a: b, b: a };
+				}
+			}
+		}
+		if (best) return best;
+	}
+	return null;
+}
+
+function axesOf(spec, positions, j) {
+	if (spec.type === 'triple') return [sub(positions[spec.c], positions[j]), sub(positions[spec.a], positions[spec.b])];
+	return [sub(positions[spec.a], positions[j]), sub(positions[spec.b], positions[j])];
+}
+
+function turnFromTargets(j, targets, positions, rest, above) {
+	const spec = bestChildAxes(j, targets, rest);
+	if (spec) {
+		const posed = frame(...axesOf(spec, positions, j));
+		const resting = frame(...axesOf(spec, rest, j));
+		if (posed && resting) return mul(posed, conjugate(resting));
+	}
+	const c = targets.find((k) => length(sub(rest[k], rest[j])) > 1e-6);
+	if (c !== undefined) return mul(between(rotate(above, sub(rest[c], rest[j])), sub(positions[c], positions[j])), above);
+	return above;
+}
+
 // Each joint's global turn in a placed pose, from the positions alone: a joint
-// with two or more children is turned so they point as placed, one with a
-// single child swings its parent's turn onto that child's direction, and a leaf
-// turns with its parent. At rest every joint is unturned.
+// with two or more children is turned by its best-conditioned child axes, one
+// with a single child swings its parent's turn onto that child's direction, and
+// a leaf turns with its parent. At rest every joint is unturned.
 export function globalTurns(positions, skeleton) {
 	const { parents } = skeleton;
 	const rest = restPositions(skeleton);
 	const children = parents.map(() => []);
 	parents.forEach((p, j) => { if (p >= 0) children[p].push(j); });
-	const frame = (u, v) => {
-		const z = cross(u, v);
-		if (length(z) < 1e-6 * length(u) * length(v)) return null;
-		const x = normalized(u), zz = normalized(z);
-		return fromAxes(x, cross(zz, x), zz);
-	};
 	const turns = new Array(parents.length);
 	parents.forEach((p, j) => {
 		const above = p < 0 ? IDENTITY : turns[p];
-		const kids = children[j];
-		if (kids.length >= 2) {
-			const [a, b] = kids;
-			const posed = frame(sub(positions[a], positions[j]), sub(positions[b], positions[j]));
-			const resting = frame(sub(rest[a], rest[j]), sub(rest[b], rest[j]));
-			if (posed && resting) {
-				turns[j] = mul(posed, conjugate(resting));
-				return;
-			}
-		}
-		if (kids.length >= 1) {
-			const c = kids[0];
-			turns[j] = mul(between(rotate(above, sub(rest[c], rest[j])), sub(positions[c], positions[j])), above);
-			return;
-		}
-		turns[j] = above;
+		turns[j] = turnFromTargets(j, children[j], positions, rest, above);
 	});
 	return turns;
 }
@@ -141,6 +192,8 @@ export function placePoses(poses, skeleton, frames) {
 	const s = -skeletonFloor / rigHips;
 	const origin = rest[root];
 	const toSkeleton = (p) => [(p[0] - origin[0]) * s, (p[1] - rigFloor) * s, (p[2] - origin[2]) * s];
+	const children = skeleton.parents.map(() => []);
+	skeleton.parents.forEach((p, j) => { if (p >= 0) children[p].push(j); });
 
 	const placed = [];
 	for (const key of poses.keys ?? []) {
@@ -167,23 +220,35 @@ export function placePoses(poses, skeleton, frames) {
 			}
 			at[j] = [at[a][0] + (d[0] / n) * bone, at[a][1] + (d[1] / n) * bone, at[a][2] + (d[2] / n) * bone];
 		}
-		// The joints the rig has no word for, parents first.
-		for (let j = 1; j < names.length; j++) {
-			if (at[j]) continue;
-			// The parent is placed by now: named, or filled on an earlier turn.
-			const p = skeleton.parents[j], pp = skeleton.parents[p];
-			const below = firstNamedBelow(skeleton, j, at);
-			let from = [0, 0, 1], to = [0, 0, 1];
-			if (below >= 0) {
-				from = sub(skeletonRest[below], skeletonRest[p]);
-				to = sub(at[below], at[p]);
-			} else if (pp >= 0) {
-				from = sub(skeletonRest[p], skeletonRest[pp]);
-				to = sub(at[p], at[pp]);
+		// Fill unnamed joints parents first, carrying each parent's turn down
+		// so unnamed leaves keep the parent's yaw and twist.
+		const turns = new Array(names.length).fill(IDENTITY);
+		for (let j = 0; j < names.length; j++) {
+			const p = skeleton.parents[j];
+			const above = p < 0 ? IDENTITY : turns[p];
+			if (!at[j]) {
+				const below = firstNamedAtOrBelow(skeleton, j, raw);
+				const q = below >= 0
+					? mul(between(rotate(above, sub(skeletonRest[below], skeletonRest[p])), sub(at[below], at[p])), above)
+					: above;
+				at[j] = add(at[p], rotate(q, sub(skeletonRest[j], skeletonRest[p])));
+				turns[j] = q;
+			} else {
+				const targets = [];
+				for (const c of children[j]) {
+					const t = firstNamedAtOrBelow(skeleton, c, raw);
+					if (t >= 0) targets.push(t);
+				}
+				turns[j] = turnFromTargets(j, targets, at, skeletonRest, above);
 			}
-			at[j] = add(at[p], swing(sub(skeletonRest[j], skeletonRest[p]), from, to));
 		}
-		placed.push({ frame, positions: at, turns: globalTurns(at, skeleton), effectors: effectorsOf(key, skeleton) });
+		const finalTurns = globalTurns(at, skeleton);
+		const locals = finalTurns.map((q, j) => {
+			const p = skeleton.parents[j];
+			return p < 0 ? q : unit(mul(conjugate(finalTurns[p]), q));
+		});
+		const positions = forward(skeleton, (j) => locals[j], at[0]).positions;
+		placed.push({ frame, positions, turns: finalTurns, effectors: effectorsOf(key, skeleton) });
 	}
 	placed.sort((a, b) => a.frame - b.frame);
 	return placed;
