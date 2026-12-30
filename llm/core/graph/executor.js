@@ -137,7 +137,7 @@ export class Executor {
 
 	// Run what `targets` (node ids; the graph's sinks when left out) need.
 	// Returns { results: { sinkId: what it returned }, ran: [ids], cached: [ids] }.
-	async run(graph, { targets = null, onProgress = null, cancelled = null } = {}) {
+	async run(graph, { targets = null, onProgress = null, cancelled = null, ctxExtra = null } = {}) {
 		const g = normalizeGraph(graph);
 		const defs = new Map();
 		for (const n of g.nodes.values()) defs.set(n.id, nodeType(n.type));
@@ -262,6 +262,7 @@ export class Executor {
 						inputs[name] = p.def.inputs.find((i) => i.name === name).many ? values : values[0];
 					}
 					const ctx = {
+						...(ctxExtra ?? {}),
 						id,
 						type: n.type,
 						keep: this.keep,

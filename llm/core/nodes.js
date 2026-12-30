@@ -4,23 +4,9 @@
 
 import { llm, image } from './llm.js';
 import { defineNodes } from '/core/graph/registry.js';
+import { saveNodeOutput } from '/core/graph/output.js';
 import { vaeKind, KIND_FORMAT, FORMATS, encodeImage, decodeLatent } from '/core/vae/latents.js';
-import { readMeshGlb, writeMeshGlb, vertexNormals } from '/core/mesh/glb.js';
-
-// `#` in a file name is the next number not yet taken: out-#.png is out-1.png,
-// then out-2.png.
-function numbered(path) {
-	if (!path.includes('#')) return path;
-	for (let n = 1; ; n++) {
-		const p = path.replace('#', String(n));
-		if (!llm.exists(p)) return p;
-	}
-}
-
-function makeDirFor(path) {
-	const slash = path.lastIndexOf('/');
-	if (slash > 0) globalThis.__llm.makeDir(path.slice(0, slash));
-}
+import { readMeshGlb, meshGlb, vertexNormals } from '/core/mesh/glb.js';
 
 defineNodes('core', {
 	'core.load_image': {
@@ -50,16 +36,16 @@ defineNodes('core', {
 	'core.save_image': {
 		title: 'Save image',
 		category: 'image',
-		description: 'Writes a PNG. A # in the name becomes the next free number.',
+		description: 'Writes a PNG. A # in the name becomes the next free number. When connected to a remote server, `save_to` chooses server, local, or both.',
 		output: true,
-		inputs: { image: 'IMAGE', path: 'STRING=output/image-#.png' },
+		inputs: { image: 'IMAGE', path: 'STRING=output/image-#.png', save_to: 'ENUM(server|local|both)=server' },
 		outputs: {},
-		run({ image: img, path }) {
-			const out = numbered(path);
-			makeDirFor(out);
-			image.savePng(out, img);
-			llm.print(`  saved ${out} (${img.width}x${img.height})`);
-			return { output: out, width: img.width, height: img.height };
+		run({ image: img, path, save_to }, ctx) {
+			const png = image.encodePng(img);
+			const saved = saveNodeOutput(ctx, { path, bytes: png, saveTo: save_to, mime: 'image/png', numberHash: true });
+			if (saved.output) llm.print(`  saved ${saved.output} (${img.width}x${img.height})`);
+			if (saved.localTarget) llm.print(`  queued local save ${saved.localTarget} (${img.width}x${img.height})`);
+			return { ...saved, ...(ctx?.remoteJob ? { image: img } : {}), width: img.width, height: img.height };
 		},
 	},
 
@@ -88,21 +74,20 @@ defineNodes('core', {
 	'core.save_mesh': {
 		title: 'Save mesh',
 		category: '3d',
-		description: 'Writes a .glb. A # in the name becomes the next free number.',
+		description: 'Writes a .glb. A # in the name becomes the next free number. When connected to a remote server, `save_to` chooses server, local, or both.',
 		output: true,
-		inputs: { mesh: 'MESH', path: 'STRING=output/mesh-#.glb' },
+		inputs: { mesh: 'MESH', path: 'STRING=output/mesh-#.glb', save_to: 'ENUM(server|local|both)=server' },
 		outputs: {},
-		run({ mesh, path }) {
-			const out = numbered(path);
-			makeDirFor(out);
+		run({ mesh, path, save_to }, ctx) {
 			const { positions, indices } = mesh;
-			writeMeshGlb(out, {
+			const bytes = meshGlb({
 				name: mesh.name ?? 'mesh', positions, indices, normals: mesh.normals ?? vertexNormals(positions, indices),
 				generator: 'llm-runner', extras: mesh.stats ?? null,
 			});
+			const saved = saveNodeOutput(ctx, { path, bytes, saveTo: save_to, mime: 'model/gltf-binary', numberHash: true });
 			const vertices = positions.length / 3, faces = indices.length / 3;
-			llm.print(`  saved ${out} (${vertices} vertices, ${faces} faces)`);
-			return { output: out, vertices, faces };
+			if (saved.output) llm.print(`  saved ${saved.output} (${vertices} vertices, ${faces} faces)`);
+			return { ...saved, vertices, faces };
 		},
 	},
 

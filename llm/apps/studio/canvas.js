@@ -9,7 +9,8 @@
 // port with a row of its own. A node's picture, when it has one, is under its
 // settings.
 
-import { app, run } from './app.js';
+import { llm, image } from '/core/llm.js';
+import { app, run, setImage } from './app.js';
 import { allTypes, defOf, isSetting, isWired } from './doc.js';
 import { layoutOf } from './layout.js';
 import { editor } from './fields.js';
@@ -398,23 +399,36 @@ export class GraphCanvas extends three.Widget {
 		const images = paths.filter((f) => IMAGE_FILE.test(f));
 		const skipped = paths.filter((f) => !IMAGE_FILE.test(f));
 		let added = null;
+		const name = (f) => f.slice(f.lastIndexOf('/') + 1);
 		for (const path of images) {
+			let node;
 			if (target?.type === 'core.load_image' && path === images[0]) {
-				app.doc.setParam(target.id, 'path', path);
-				added = target;
-				continue;
+				node = target;
+			} else {
+				node = app.doc.add('core.load_image', at);
+				at = [at[0], at[1] + layoutOf(node).h + 20];
 			}
-			added = app.doc.add('core.load_image', at);
-			app.doc.setParam(added.id, 'path', path);
-			at = [at[0], at[1] + layoutOf(added).h + 20];
+			added = node;
+			if (app.backend?.isRemote) {
+				try {
+					setImage(node.id, image.load(path));
+				} catch { /* preview optional */ }
+				app.say(`uploading ${name(path)}…`);
+				app.backend.uploadFile(path).then((up) => {
+					app.doc.setParam(node.id, 'path', up.path);
+					app.say(`uploaded ${name(path)} → ${up.path}`);
+					app.changed();
+				}).catch((e) => app.say(`upload failed: ${e.message ?? e}`, true));
+			} else {
+				app.doc.setParam(node.id, 'path', path);
+			}
 		}
 		if (added) {
 			this.selectNodes([added.id], 'replace');
 			app.changed();
 		}
-		const name = (f) => f.slice(f.lastIndexOf('/') + 1);
 		if (skipped.length) app.say(`not an image (png or jpeg): ${skipped.map(name).join(', ')}`, true);
-		else if (images.length) app.say(`dropped ${images.map(name).join(', ')}`);
+		else if (images.length && !app.backend?.isRemote) app.say(`dropped ${images.map(name).join(', ')}`);
 	}
 
 	// The topmost node whose card covers a graph point, by the layout's height.

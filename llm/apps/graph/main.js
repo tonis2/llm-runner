@@ -13,8 +13,9 @@ import * as op from '/core/ops.js';
 import { Executor } from '/core/graph/executor.js';
 import { catalogue } from '/core/graph/registry.js';
 import { loadPlugins, readSettings } from '/core/graph/plugins.js';
+import { createServerApi } from './server_api.js';
 
-const state = { plugins: [], settings: {}, server: null };
+const state = { plugins: [], settings: {}, server: null, api: null };
 
 function readGraph(config) {
 	const g = config.graph;
@@ -63,8 +64,16 @@ llm.plugin({
 		state.settings = readSettings();
 		op.useMatrixCores(config.matrix_cores ?? state.settings.matrix_cores ?? true);
 		state.plugins = await loadPlugins(llm.root, state.settings);
+		state.api = createServerApi(state, { readGraph, describe });
 		const loaded = state.plugins.filter((p) => p.loaded).map((p) => p.name);
 		llm.print(`graph: plugins ${loaded.join(', ') || 'none'}; ${Object.keys(catalogue()).length} node types`);
+	},
+	async handleAsync() {},
+	async pumpAsync() {
+		if (state.api) await state.api.pumpAsync();
+	},
+	async runNextJob() {
+		if (state.api) await state.api.runNextJob();
 	},
 	async generate(config) {
 		if (config.list) {

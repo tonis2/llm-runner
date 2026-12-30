@@ -17,8 +17,9 @@ import { vaeKind, KIND_FORMAT } from '/core/vae/latents.js';
 import { NODE_W } from './theme.js';
 
 let types = {};
-export function refreshTypes() { types = catalogue(); return types; }
+export function refreshTypes(remoteTypes = null) { types = remoteTypes ?? catalogue(); return types; }
 export function allTypes() { return types; }
+export function clearVaeFormats() { vaeFormats.clear(); }
 
 // The definition of a node's type, or a stand-in for one whose plugin is not
 // loaded - it keeps its settings and draws as missing.
@@ -48,6 +49,7 @@ export function isWired(v) { return wireList(v).length > 0; }
 const vaeFormats = new Map();
 function vaeFormatOf(path) {
 	if (typeof path !== 'string' || !path) return null;
+	if (Doc.vaeFormatOf) return Doc.vaeFormatOf(path);
 	if (vaeFormats.has(path)) return vaeFormats.get(path);
 	let format = null;
 	try {
@@ -267,6 +269,8 @@ export class Doc {
 
 	// How tall a node is drawn, for spacing a layout; `layout.js` sets it.
 	static heightOf = null;
+	// Optional remote VAE format lookup hook; `main.js` sets it when connected remotely.
+	static vaeFormatOf = null;
 
 	// Columns by depth - the longest path from something with no inputs - and
 	// stacked down each column. For graphs that arrive without positions.

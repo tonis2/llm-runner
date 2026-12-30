@@ -97,7 +97,19 @@ function freeThumb(item) {
 // A small picture for the card: `img`, or the image at a path.
 function setThumb(item, img) {
 	try {
-		if (typeof img === 'string') img = llm.exists(img) ? image.load(img) : null;
+		if (typeof img === 'string') {
+			if (app.backend?.isRemote) {
+				if (!app.backend.connected) return;
+				app.backend.thumb(img, THUMB).then((remoteImg) => {
+					if (!remoteImg || !remoteImg.pixels) return;
+					const tex = three.ui.texture(remoteImg, item.thumb ? item.thumb.tex : 0);
+					item.thumb = { tex, width: remoteImg.width, height: remoteImg.height };
+					app.widgets.queue?.update();
+				}).catch(() => { /* no remote preview */ });
+				return;
+			}
+			img = llm.exists(img) ? image.load(img) : null;
+		}
 		if (!img || !img.pixels) return;
 		const s = THUMB / Math.max(img.width, img.height);
 		const w = Math.max(1, Math.round(img.width * s));

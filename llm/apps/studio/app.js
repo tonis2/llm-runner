@@ -3,10 +3,10 @@
 // `app.refresh()` (everything) so the widgets that show it draw again.
 
 import { llm, image } from '/core/llm.js';
-import { Executor, Cancelled } from '/core/graph/executor.js';
+import { Cancelled } from '/core/graph/executor.js';
 import { writeSettings } from '/core/graph/plugins.js';
-import { decodeLatent, FORMATS, vaeKind, KIND_FORMAT } from '/core/vae/latents.js';
 import { Doc } from './doc.js';
+import { LocalBackend } from './backend.js';
 
 export const app = {
 	doc: new Doc(),
@@ -27,6 +27,8 @@ export const app = {
 	statusError: false,
 	settings: {},
 	plugins: [],
+	backend: new LocalBackend(),
+	nodeOutputs: {},
 	executor: null,
 	widgets: {},
 
@@ -95,29 +97,6 @@ export function dropImages() {
 // ---------------------------------------------------------------------------
 // Running
 
-// A step preview needs a small decoder for the latent's format; taef1 reads
-// Flux 1 latents (Z-Image's). Flux 2 has none yet, so its steps show progress
-// only.
-let previewDecoder = null;
-async function previewFor(latent) {
-	const path = app.settings.preview_vae;
-	if (!path) return null;
-	if (!previewDecoder || previewDecoder.path !== path) {
-		let format = null;
-		try {
-			const m = llm.open(path);
-			format = KIND_FORMAT[vaeKind(m)];
-			m.close();
-		} catch { format = null; }
-		previewDecoder = { path, format };
-	}
-	if (previewDecoder.format !== latent.format) return null;
-	const f = FORMATS[latent.format].factor;
-	const w = latent.w * f, h = latent.h * f;
-	const pixels = await decodeLatent(path, latent);
-	return image.fromTensor(pixels, w, h, pixels.length / (w * h));
-}
-
 // Run the graph (or what `targets` need). Results stay cached between runs,
 // so changing the seed re-samples without reloading the model.
 export async function run(targets = null) {
@@ -130,53 +109,62 @@ export async function run(targets = null) {
 // `label` goes before every status line; `show` puts the node states and
 // pictures on the open graph's nodes, which only makes sense when `graph` is
 // that graph.
-export async function runGraph(graph, { targets = null, label = '', show = true } = {}) {
+export async function runGraph(graph, { targets = null, label = '', show = true, attachJobId = null } = {}) {
 	if (app.running) return { status: 'error', error: 'already running', node: null, outputs: [] };
+	if (app.backend?.isRemote && !app.backend.connected) {
+		app.say('not connected to remote server', true);
+		return { status: 'error', error: 'not connected to remote server', node: null, outputs: [] };
+	}
 	const say = (text, error = false) => app.say(label ? `${label} · ${text}` : text, error);
 	app.running = true;
 	app.cancelRequested = false;
 	app.nodeState = {};
 	app.progress = null;
-	say('running…');
-	app.executor ??= new Executor({ keep: true, yieldFrame: () => three.nextFrame() });
+	if (show) app.nodeOutputs = {};
+	say(attachJobId ? `attached to remote job ${attachJobId}…` : 'running…');
 	const t0 = llm.now();
 	let current = null;
 	try {
-		const { results, ran, cached } = await app.executor.run(graph, {
-			targets,
-			cancelled: () => app.cancelRequested,
-			async onProgress(e) {
-				if (e.start) {
-					current = e.node;
-					if (show) app.nodeState[e.node] = 'running';
-					app.progress = { node: e.node, step: 0, total: 0 };
-					say(e.seed !== undefined ? `running ${e.node} (seed ${e.seed})…` : `running ${e.node}…`);
-				} else if (e.done) {
-					if (show) app.nodeState[e.node] = 'done';
-					app.progress = null;
-				} else {
-					app.progress = { node: e.node, step: e.step, total: e.total };
-					say(`${e.node}: step ${e.step}/${e.total}`);
-					if (show && e.latent) {
-						const img = await previewFor(e.latent());
-						if (img) setImage(e.node, img);
-					}
+		const onProgress = async (e) => {
+			if (e.previewImage) {
+				if (show) setImage(e.node, e.previewImage);
+			} else if (e.start) {
+				current = e.node;
+				if (show) app.nodeState[e.node] = 'running';
+				app.progress = { node: e.node, step: 0, total: 0 };
+				say(e.seed !== undefined ? `running ${e.node} (seed ${e.seed})…` : `running ${e.node}…`);
+			} else if (e.done) {
+				if (show) app.nodeState[e.node] = 'done';
+				app.progress = null;
+			} else {
+				app.progress = { node: e.node, step: e.step, total: e.total };
+				say(`${e.node}: step ${e.step}/${e.total}`);
+				if (!app.backend.isRemote && show && e.latent) {
+					const img = await app.backend.previewFor(e.latent(), app.settings);
+					if (img) setImage(e.node, img);
 				}
-				app.changed();
-			},
-		});
+			}
+			app.changed();
+		};
+		const runRes = attachJobId && app.backend.isRemote
+			? await app.backend.attach(attachJobId, { onProgress, cancelled: () => app.cancelRequested })
+			: await app.backend.run(graph, { targets, onProgress, cancelled: () => app.cancelRequested });
+		const { results, ran, cached } = runRes;
 		if (show) {
 			for (const id of cached) app.nodeState[id] = 'cached';
 			for (const [id, r] of Object.entries(results)) {
 				if (r && r.image && r.image.pixels) setImage(id, r.image);
-				else if (r && typeof r.output === 'string' && /\.(png|jpe?g)$/i.test(r.output) && llm.exists(r.output)) setImage(id, image.load(r.output));
+				else if (!app.backend.isRemote && r && typeof r.output === 'string' && /\.(png|jpe?g)$/i.test(r.output) && llm.exists(r.output)) setImage(id, image.load(r.output));
 			}
+			app.nodeOutputs = runRes.nodeOutputs ?? {};
 		}
-		const outputs = Object.values(results).map((r) => r && r.output).filter((o) => typeof o === 'string');
+		const outputs = Array.isArray(runRes.outputs)
+			? runRes.outputs
+			: Object.values(results).map((r) => r && r.output).filter((o) => typeof o === 'string');
 		say(`done in ${((llm.now() - t0) / 1000).toFixed(1)}s: ${ran.length} ran, ${cached.length} cached${outputs.length ? ` · saved ${outputs.join(', ')}` : ''}`);
 		return { status: 'done', error: null, node: null, outputs, results };
 	} catch (e) {
-		if (e instanceof Cancelled) {
+		if (e instanceof Cancelled || e?.cancelled) {
 			if (current) delete app.nodeState[current];
 			say('cancelled');
 			return { status: 'cancelled', error: null, node: current, outputs: [] };
@@ -204,10 +192,14 @@ export function cancel() {
 }
 
 // Let go of every model and result the runs have kept.
-export function freeMemory() {
+export async function freeMemory() {
 	if (app.running) return;
-	if (app.executor) app.executor.clear();
-	app.nodeState = {};
-	app.say('freed the cached models and results');
+	try {
+		await app.backend.clearCache();
+		app.nodeState = {};
+		app.say(app.backend.isRemote ? 'freed cached models on the remote server' : 'freed the cached models and results');
+	} catch (e) {
+		app.say(`could not free memory: ${e.message ?? e}`, true);
+	}
 	app.refresh();
 }

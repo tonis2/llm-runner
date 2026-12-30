@@ -4,13 +4,15 @@
   "dependency-search-paths": ["lib/three.c3l/lib"],
   "dependencies": [
                    "shady", "fastjs", "mcp", "c3w", "collision", "ktx", "font", "cui", "vk", "image", "gltf", "openxr", "grpc"],
+  "features": [ "GRPC_TLS" ],
   "authors": [ "John Doe <john.doe@example.com>" ],
   "version": "0.1.0",
   "sources": [
     "lib/gguf/**",
     "lib/model/**",
     "lib/host/**",
-    "lib/pipeline/**"
+    "lib/pipeline/**",
+    "server/**"
   ],
   "test-sources": [ "test/**" ],
   "build-dir": "build",
@@ -20,8 +22,6 @@
     "llm-runner": {
 			"type": "executable",
       "sources": ["runner/**",
-				"server/http.c3",
-				"server/server.c3",
 				"lib/three.c3l/src/app/**",
 				"lib/three.c3l/src/gpu/**",
 				"lib/three.c3l/src/js/**",

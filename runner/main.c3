@@ -32,6 +32,7 @@ import three;
 import vk;
 import llm::host;
 import llm::pipeline;
+import server::tls_util;
 import std::io;
 import std::io::file;
 import std::io::path;
@@ -39,6 +40,8 @@ import std::core::mem;
 import std::collections::list;
 import std::encoding::json;
 import std::collections::object;
+import std::net::url;
+import std::os::env;
 
 three::Renderer heap_renderer;
 
@@ -49,8 +52,22 @@ struct Options
 	String config;          // a JSON file of settings
 	List{String} overrides; // key=value, applied over the file
 	bool server;
+	bool is_serve_cmd;
 	String bind;
+	bool bind_set;
 	uint port;
+	bool port_set;
+	String ip;
+	String token;
+	String cert;
+	String key;
+	String ca;
+	String pin;
+	List {String} sans;
+	bool tls_flag;
+	bool no_tls;
+	bool no_auth;
+	bool insecure;
 	bool validate;
 	uint width;
 	uint height;
@@ -64,7 +81,11 @@ fn void usage()
 {
 	io::printn("usage: llm-runner <plugin | script.js> [--config file.json] [key=value ...]");
 	io::printn("       llm-runner run graph.json [node.input=value ...]");
-	io::printn("       llm-runner ui [--size WxH] [--entry llm/tests/x.js]");
+	io::printn("       llm-runner serve [--bind addr] [--port n] [--token secret | --no-auth]");
+	io::printn("                        [--cert cert.pem --key key.pem | --no-tls] [--san host]");
+	io::printn("       llm-runner ui [--ip host[:port]] [--port n] [--token secret]");
+	io::printn("                     [--pin sha256:...] [--ca cert.pem] [--insecure]");
+	io::printn("                     [--size WxH] [--entry llm/tests/x.js]");
 	io::printn("                  [--plugins dir] [--server [--bind addr] [--port n]] [--validate]");
 }
 
@@ -72,6 +93,7 @@ fn Options? parse_args(String[] args)
 {
 	Options o = { .bind = "127.0.0.1", .port = 7860, .width = 1600, .height = 1000 };
 	o.overrides.init(mem, 4);
+	o.sans.init(mem, 2);
 	for (usz i = 1; i < args.len; i++)
 	{
 		String a = args[i];
@@ -80,8 +102,19 @@ fn Options? parse_args(String[] args)
 			case a == "--plugins" && i + 1 < args.len: o.plugins = args[++i];
 			case a == "--config" && i + 1 < args.len: o.config = args[++i];
 			case a == "--server": o.server = true;
-			case a == "--bind" && i + 1 < args.len: o.bind = args[++i];
-			case a == "--port" && i + 1 < args.len: o.port = args[++i].to_uint() ?? 7860;
+			case a == "--bind" && i + 1 < args.len: o.bind = args[++i]; o.bind_set = true;
+			case a == "--port" && i + 1 < args.len: o.port = args[++i].to_uint() ?? 7860; o.port_set = true;
+			case a == "--ip" && i + 1 < args.len: o.ip = args[++i];
+			case a == "--token" && i + 1 < args.len: o.token = args[++i];
+			case a == "--cert" && i + 1 < args.len: o.cert = args[++i];
+			case a == "--key" && i + 1 < args.len: o.key = args[++i];
+			case a == "--ca" && i + 1 < args.len: o.ca = args[++i];
+			case a == "--pin" && i + 1 < args.len: o.pin = args[++i];
+			case a == "--san" && i + 1 < args.len: o.sans.push(args[++i]);
+			case a == "--tls": o.tls_flag = true;
+			case a == "--no-tls": o.no_tls = true;
+			case a == "--no-auth": o.no_auth = true;
+			case a == "--insecure": o.insecure = true;
 			case a == "--validate": o.validate = true;
 			case a == "--entry" && i + 1 < args.len: o.entry = args[++i];
 			case a == "--size" && i + 1 < args.len:
@@ -106,6 +139,20 @@ fn Options? parse_args(String[] args)
 				return io::EOF~;
 		}
 	}
+	if (o.target == "serve")
+	{
+		o.target = "graph";
+		o.server = true;
+		o.is_serve_cmd = true;
+		if (!o.bind_set) o.bind = "0.0.0.0";
+	}
+	if (o.token.len == 0 && !o.no_auth)
+	{
+		if (try env_tok = env::get_var(mem, "LLM_RUNNER_TOKEN"))
+		{
+			if (env_tok.len > 0) o.token = env_tok;
+		}
+	}
 	if (o.target == "run")
 	{
 		io::printn("llm-runner: run takes a graph file: llm-runner run graph.json");
@@ -118,6 +165,49 @@ fn Options? parse_args(String[] args)
 	}
 	o.plugins = pipeline::plugins_root(mem, o.plugins, "llm");
 	return o;
+}
+
+fn String normalize_remote_url(String raw, uint port, bool port_set)
+{
+	String s = raw.trim();
+	bool has_scheme = s.contains("://");
+	String candidate = has_scheme ? s : string::tformat("https://%s", s);
+	url::Url? parsed = url::parse(tmem, candidate);
+	if (catch parsed) return candidate;
+
+	String scheme = parsed.scheme.len > 0 ? parsed.scheme : "https";
+	int eff_port = parsed.port;
+	if (port_set) { eff_port = (int)port; }
+	else if (eff_port == 0 && !has_scheme) { eff_port = (int)port; }
+
+	bool ipv6 = parsed.host.contains(":") && !parsed.host.starts_with("[");
+	String host = ipv6 ? string::tformat("[%s]", parsed.host) : parsed.host;
+	if (eff_port > 0)
+	{
+		return string::tformat("%s://%s:%d", scheme, host, eff_port);
+	}
+	return string::tformat("%s://%s", scheme, host);
+}
+
+fn String load_or_create_server_token()
+{
+	path::Path? home = path::home_directory(tmem);
+	if (catch home) return tls_util::generate_random_token(mem);
+	String dir = string::tformat("%s/.config/llm-runner", (String)home);
+	String tok_path = string::tformat("%s/server_token", dir);
+	if (file::is_file(tok_path))
+	{
+		if (try bytes = file::load(tmem, tok_path))
+		{
+			String existing = ((String)bytes).trim();
+			if (existing.len > 0) return existing.copy(mem);
+		}
+	}
+	(void)path::mkdir(dir, recursive: true);
+	String tok = tls_util::generate_random_token(mem);
+	(void)file::save(tok_path, (char[])tok);
+	(void)file::chmod(tok_path, USER_READ | USER_WRITE);
+	return tok;
 }
 
 <*
@@ -187,6 +277,20 @@ fn String config_script(Options* o)
 			js_quote(key), js_quote(value), js_quote(key), js_quote(value));
 	}
 	s.appendf("globalThis.__llm_config = c;\nglobalThis.__llm_root = %s;\n", js_quote(o.plugins));
+	if (o.ip.len > 0)
+	{
+		String remote_url = normalize_remote_url(o.ip, o.port, o.port_set);
+		s.appendf("globalThis.__llm_remote = { url: %s, token: %s, ca: %s, pin: %s, insecure: %s };\n",
+			js_quote(remote_url),
+			js_quote(o.token),
+			js_quote(o.ca),
+			js_quote(o.pin),
+			o.insecure ? "true" : "false");
+	}
+	else
+	{
+		s.append("globalThis.__llm_remote = null;\n");
+	}
 	return s.str_view();
 }
 
@@ -262,6 +366,8 @@ fn void ui_setup(three::JsRuntime* runtime)
 	three::RunResult setup = runtime.run(config_script(&ui_options), "config");
 	defer setup.free();
 	report(&setup, "reading the config");
+	three::RunResult ui_flag = runtime.run("globalThis.__llm_ui = true;", "ui_flag");
+	ui_flag.free();
 }
 
 fn int main(String[] args)
@@ -362,7 +468,118 @@ return p.name || 'plugin';
 
 	if (o.server)
 	{
-		return serve(&runtime, o.bind, o.port) ? 0 : 1;
+		three::RunResult has_async = runtime.run("return typeof globalThis.__llm_plugin?.handleAsync === 'function';", "check_async");
+		bool use_async = has_async.ok && has_async.value == "true";
+		has_async.free();
+		if (!use_async)
+		{
+			return serve(&runtime, o.bind, o.port) ? 0 : 1;
+		}
+
+		bool use_tls = o.is_serve_cmd ? !o.no_tls : (o.tls_flag || o.cert.len > 0 || o.key.len > 0);
+		String cert_pem = "";
+		String key_pem = "";
+		String fingerprint = "";
+		if (use_tls)
+		{
+			String cert_path = o.cert;
+			String key_path = o.key;
+			if (cert_path.len == 0 || key_path.len == 0)
+			{
+				if (cert_path.len != key_path.len)
+				{
+					io::printn("llm-runner: pass both --cert and --key (or neither to auto-generate)");
+					return 1;
+				}
+				path::Path? home = path::home_directory(tmem);
+				if (catch home)
+				{
+					io::printn("llm-runner: no home directory for auto-generated TLS cert; pass --cert and --key");
+					return 1;
+				}
+				String tls_dir = string::tformat("%s/.config/llm-runner/tls", (String)home);
+				cert_path = string::tformat("%s/cert.pem", tls_dir);
+				key_path = string::tformat("%s/key.pem", tls_dir);
+				List {String} extra_sans;
+				extra_sans.tinit(o.sans.len() + 1);
+				extra_sans.push(o.bind);
+				foreach (san : o.sans) extra_sans.push(san);
+				if (catch err = tls_util::ensure_self_signed_cert(cert_path, key_path, extra_sans.array_view()))
+				{
+					io::printfn("llm-runner: could not generate self-signed TLS certificate (%s); install openssl or pass --cert/--key", err);
+					return 1;
+				}
+			}
+			char[]? c_bytes = file::load(tmem, cert_path);
+			if (catch err = c_bytes)
+			{
+				io::printfn("llm-runner: could not read TLS cert %s (%s)", cert_path, err);
+				return 1;
+			}
+			char[]? k_bytes = file::load(tmem, key_path);
+			if (catch err = k_bytes)
+			{
+				io::printfn("llm-runner: could not read TLS key %s (%s)", key_path, err);
+				return 1;
+			}
+			cert_pem = (String)c_bytes;
+			key_pem = (String)k_bytes;
+			if (try fp = tls_util::cert_file_fingerprint(tmem, cert_path))
+			{
+				fingerprint = fp;
+			}
+		}
+
+		String auth_token = o.token;
+		if (o.is_serve_cmd && !o.no_auth && auth_token.len == 0)
+		{
+			auth_token = load_or_create_server_token();
+		}
+		if (o.is_serve_cmd && o.no_auth)
+		{
+			io::printn("[server] WARNING: authentication disabled (--no-auth)");
+		}
+		if (o.is_serve_cmd && !use_tls)
+		{
+			io::printn("[server] WARNING: TLS disabled (--no-tls); traffic is unencrypted");
+		}
+		String gpu_name = ((ZString)&renderer.gpu.limits.device_name).str_view();
+		String connect_host = (o.bind == "0.0.0.0" || o.bind == "::")
+			? (o.sans.len() > 0 ? o.sans[0] : "<server-ip>")
+			: o.bind;
+		if (use_tls && fingerprint.len > 0)
+		{
+			if (auth_token.len > 0)
+			{
+				io::printfn("[server] connect: llm-runner ui --ip %s:%d --pin %s --token %s",
+					connect_host, o.port, fingerprint, auth_token);
+			}
+			else
+			{
+				io::printfn("[server] connect: llm-runner ui --ip %s:%d --pin %s",
+					connect_host, o.port, fingerprint);
+			}
+		}
+		else if (!use_tls && auth_token.len > 0)
+		{
+			io::printfn("[server] connect: llm-runner ui --ip http://%s:%d --token %s",
+				connect_host, o.port, auth_token);
+		}
+		else if (auth_token.len > 0)
+		{
+			io::printfn("[server] auth token: %s", auth_token);
+		}
+
+		return serve_async(&runtime, {
+			.bind = o.bind,
+			.port = o.port,
+			.use_tls = use_tls,
+			.cert_pem = cert_pem,
+			.key_pem = key_pem,
+			.auth_token = auth_token,
+			.fingerprint = fingerprint,
+			.gpu_name = gpu_name,
+		}) ? 0 : 1;
 	}
 
 	three::RunResult generated = runtime.run(`

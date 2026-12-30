@@ -10,7 +10,8 @@
 import { llm } from '/core/llm.js';
 import * as op from '/core/ops.js';
 import { defineNodes } from '/core/graph/registry.js';
-import { writeText } from '/core/graph/plugins.js';
+import { saveNodeOutput } from '/core/graph/output.js';
+import { utf8 } from '/core/graph/plugins.js';
 import { cleanUpMotion } from '/core/motion/cleanup.js';
 import { Sam3dBody } from './pose.js';
 import { drawPreview } from './keypoints.js';
@@ -127,13 +128,13 @@ defineNodes('sam3dbody', {
 		category: 'motion',
 		description: 'The skeleton and its animation as a .glb, no mesh.',
 		output: true,
-		inputs: { motion: 'MOTION', path: 'STRING=output/motion.glb' },
+		inputs: { motion: 'MOTION', path: 'STRING=output/motion.glb', save_to: 'ENUM(server|local|both)=server' },
 		outputs: {},
-		run({ motion, path }) {
-			makeDirFor(path);
-			llm.writeBytes(path, clipGlb(motion, motion.name));
-			llm.print(`  saved ${path} (${motion.frames} frames)`);
-			return { output: path, frames: motion.frames };
+		run({ motion, path, save_to }, ctx) {
+			const bytes = clipGlb(motion, motion.name);
+			const saved = saveNodeOutput(ctx, { path, bytes, saveTo: save_to, mime: 'model/gltf-binary', numberHash: false });
+			if (saved.output) llm.print(`  saved ${saved.output} (${motion.frames} frames)`);
+			return { ...saved, frames: motion.frames };
 		},
 	},
 
@@ -142,13 +143,13 @@ defineNodes('sam3dbody', {
 		category: 'motion',
 		description: 'The motion as BVH, centimetres, Z-X-Y rotations.',
 		output: true,
-		inputs: { motion: 'MOTION', path: 'STRING=output/motion.bvh' },
+		inputs: { motion: 'MOTION', path: 'STRING=output/motion.bvh', save_to: 'ENUM(server|local|both)=server' },
 		outputs: {},
-		run({ motion, path }) {
-			makeDirFor(path);
-			writeText(path, clipBvh(motion));
-			llm.print(`  saved ${path} (${motion.frames} frames)`);
-			return { output: path, frames: motion.frames };
+		run({ motion, path, save_to }, ctx) {
+			const bytes = utf8(clipBvh(motion));
+			const saved = saveNodeOutput(ctx, { path, bytes, saveTo: save_to, mime: 'text/plain; charset=utf-8', numberHash: false });
+			if (saved.output) llm.print(`  saved ${saved.output} (${motion.frames} frames)`);
+			return { ...saved, frames: motion.frames };
 		},
 	},
 
@@ -157,14 +158,14 @@ defineNodes('sam3dbody', {
 		category: 'motion',
 		description: 'Each posed frame\'s box, camera, camera translation, 2D keypoints and foot contacts.',
 		output: true,
-		inputs: { motion: 'MOTION', path: 'STRING=output/frames.json' },
+		inputs: { motion: 'MOTION', path: 'STRING=output/frames.json', save_to: 'ENUM(server|local|both)=server' },
 		outputs: {},
-		run({ motion, path }) {
+		run({ motion, path, save_to }, ctx) {
 			if (!motion.posed) throw new Error('this motion was not posed from frames');
-			makeDirFor(path);
-			writeText(path, framesJson(motion, motion.posed));
-			llm.print(`  saved ${path}`);
-			return { output: path };
+			const bytes = utf8(framesJson(motion, motion.posed));
+			const saved = saveNodeOutput(ctx, { path, bytes, saveTo: save_to, mime: 'application/json', numberHash: false });
+			if (saved.output) llm.print(`  saved ${saved.output}`);
+			return saved;
 		},
 	},
 });

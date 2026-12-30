@@ -6,6 +6,7 @@ import { app, run, cancel, freeMemory, dropImages, safe } from './app.js';
 import { editor } from './fields.js';
 import { allTypes, defOf, isSetting } from './doc.js';
 import { addToQueue, runQueue, stopQueueAfterCurrent, queueCounts } from './queue.js';
+import { renderRemotePicker } from './remote_browser.js';
 import {
 	THEME, typeColor, BAR_H, STATUS_H, TAB_H, PALETTE_W, INSPECTOR_W,
 } from './theme.js';
@@ -156,6 +157,10 @@ export class Inspector extends three.Widget {
 				rows.push(new Label(`${img.width} × ${img.height}`, { color: THEME.dim, textSize: 11 }));
 				rows.push(new Drawing({ key: `preview:${n.id}`, size: [w, h], ops: [{ op: 'image', at: [0, 0], size: [w, h], texture: img.tex, radius: 4 }] }));
 			}
+			const outMeta = app.nodeOutputs?.[n.id];
+			if (app.backend?.isRemote && outMeta?.remotePath) {
+				rows.push(new Button('Save copy locally…', safe(() => app.widgets.dialogs.openDownload(outMeta.remotePath)), { key: `saveCopy:${n.id}` }));
+			}
 			rows.push(new Row({ gap: 6 },
 				new Button('Run to here', safe(() => run([n.id]))),
 				new Button('Duplicate', safe(() => { const c = app.doc.duplicate(n.id); if (c) app.select(c.id); app.changed(); })),
@@ -207,7 +212,13 @@ export class StatusBar extends three.Widget {
 					new Label(app.status, { color: app.statusError ? THEME.error : THEME.text, textSize: 12 }),
 				)),
 			new Anchored({ h: 'end', v: 'center', margin: [10, 0] },
-				new Label(name, { color: THEME.dim, textSize: 12 })),
+				new Row({ gap: 8, cross: 'center' },
+					...(app.backend?.isRemote ? [
+						new Label(app.backend.label, { color: app.backend.connected ? THEME.running : THEME.error, textSize: 11 }),
+						...(!app.backend.connected ? [new Button('Reconnect', safe(() => app.actions.reconnect()), { key: 'reconnectBtn' })] : []),
+					] : []),
+					new Label(name, { color: THEME.dim, textSize: 12 }),
+				)),
 		);
 	}
 }
@@ -216,8 +227,7 @@ export class StatusBar extends three.Widget {
 // Menu and layout
 
 function templates() {
-	const dir = `${llm.root}/apps/graph/templates`;
-	return globalThis.__llm.listDir(dir).filter((e) => !e.dir && e.name.endsWith('.json')).map((e) => ({ name: e.name.replace(/\.json$/, ''), path: `${dir}/${e.name}` }));
+	return app.backend?.templates ?? [];
 }
 
 function menuSpec() {
@@ -225,7 +235,7 @@ function menuSpec() {
 		{ title: 'File', items: ['New', 'Open…', 'Save', 'Save as…', '-', 'Quit'] },
 		{ title: 'Templates', items: templates().map((t) => t.name) },
 		{ title: 'Run', items: ['Run', 'Cancel', '-', 'Add to queue', 'Run queue', 'Stop queue after this item', '-', 'Free memory'] },
-		{ title: 'View', items: ['Frame all', '-', 'Plugins and settings…'] },
+		{ title: 'View', items: app.backend?.isRemote ? ['Frame all', '-', 'Reconnect', 'Plugins and settings…'] : ['Frame all', '-', 'Plugins and settings…'] },
 	];
 }
 
@@ -233,7 +243,7 @@ function onMenu(menu, item) {
 	const spec = menuSpec()[menu];
 	const label = spec && spec.items[item];
 	const d = app.widgets.dialogs;
-	if (spec.title === 'Templates') return app.actions.open(templates()[item].path, { template: true });
+	if (spec.title === 'Templates') return app.actions.openTemplate(templates()[item]);
 	switch (label) {
 		case 'New': return app.actions.newGraph();
 		case 'Open…': d.openFile = true; return;
@@ -247,7 +257,16 @@ function onMenu(menu, item) {
 		case 'Stop queue after this item': return stopQueueAfterCurrent();
 		case 'Free memory': return freeMemory();
 		case 'Frame all': return app.widgets.canvas.frame();
-		case 'Plugins and settings…': d.settingsText = app.settings.preview_vae ?? ''; d.plugins = true; return;
+		case 'Reconnect': return app.actions.reconnect();
+		case 'Plugins and settings…':
+			d.settingsText = app.backend?.isRemote
+				? (app.backend.serverSettings.preview_vae ?? '')
+				: (app.settings.preview_vae ?? '');
+			d.settingsMatrixCores = app.backend?.isRemote
+				? (app.backend.serverSettings.matrix_cores ?? true)
+				: (app.settings.matrix_cores ?? true);
+			d.plugins = true;
+			return;
 	}
 }
 
@@ -331,13 +350,62 @@ export class Dialogs extends three.Widget {
 		this.saveAsText = '';
 		this.plugins = false;
 		this.settingsText = '';
+		this.settingsMatrixCores = true;
 		this.pick = null;   // { node, input, kind, start }
 		this.pickDir = '';  // where the picker is, for a folder input
+		this.pickMode = 'server';
+		this.remoteDir = '';
+		this.remoteParent = '';
+		this.remotePathInput = '';
+		this.remoteEntries = [];
+		this.remoteLoading = false;
+		this.remoteError = '';
+		this.downloadOpen = false;
+		this.downloadRemotePath = '';
+		this.downloadLocalText = '';
+	}
+
+	async browseRemote(dir) {
+		if (!app.backend?.isRemote) return;
+		this.remoteLoading = true;
+		this.remoteError = '';
+		this.update();
+		try {
+			const res = await app.backend.listDir(dir);
+			this.remoteDir = res.dir || dir || '.';
+			this.remoteParent = res.parent || '/';
+			this.remotePathInput = this.remoteDir;
+			this.remoteEntries = res.entries ?? [];
+		} catch (e) {
+			this.remoteError = e.message || String(e);
+		} finally {
+			this.remoteLoading = false;
+			this.update();
+		}
+	}
+
+	openDownload(remotePath) {
+		const base = String(remotePath).replace(/\\/g, '/').split('/').pop() || 'output.bin';
+		this.downloadRemotePath = remotePath;
+		this.downloadLocalText = `output/${base}`;
+		this.downloadOpen = true;
 	}
 
 	pickFile(node, input) {
 		const current = app.doc.node(node)?.params[input.name];
 		const kind = input.kind ?? '';
+		if (app.backend?.isRemote) {
+			const here = kind === 'dir' && typeof current === 'string' && current ? current : dirOf(current);
+			const start = here || app.backend.homeDir || '.';
+			this.pickMode = 'server';
+			this.remoteDir = start;
+			this.remotePathInput = start;
+			this.remoteEntries = [];
+			this.remoteError = '';
+			this.pick = { node, input: input.name, kind, start };
+			this.browseRemote(start);
+			return;
+		}
 		// a folder input opens in the folder it names
 		const here = kind === 'dir' && typeof current === 'string' && llm.exists(current) ? current : dirOf(current);
 		const start = here || app.settings.model_dir || globalThis.__llm.homeDir();
@@ -350,14 +418,29 @@ export class Dialogs extends three.Widget {
 	picker(pick) {
 		const choose = (path) => {
 			app.doc.setParam(pick.node, pick.input, path);
-			if (!MASKS[pick.kind]) app.settings.model_dir = dirOf(path);
+			if (!app.backend?.isRemote && !MASKS[pick.kind]) app.settings.model_dir = dirOf(path);
 			this.pick = null;
 			app.changed();
 		};
 		const folder = pick.kind === 'dir';
+		const mask = folder ? [] : MASKS[pick.kind] ?? MODEL_MASK;
+		if (app.backend?.isRemote) {
+			const allowLocalUpload = pick.kind === 'image' || pick.kind === 'mesh';
+			return renderRemotePicker({
+				dialogs: this,
+				pick,
+				backend: app.backend,
+				mask,
+				folder,
+				allowLocalUpload,
+				safe,
+				onChoose: (remotePath) => choose(remotePath),
+				onCancel: () => { this.pick = null; },
+			});
+		}
 		const props = {
 			key: `pickBrowser:${pick.node}:${pick.input}`, start: pick.start,
-			mask: folder ? [] : MASKS[pick.kind] ?? MODEL_MASK,
+			mask,
 			onChoose: safe((path) => choose(folder ? dirOf(path) : path)),
 		};
 		if (folder) props.onChange = safe((dir) => { this.pickDir = dir; });
@@ -409,12 +492,36 @@ export class Dialogs extends three.Widget {
 				pick && this.picker(pick),
 			),
 			new Dialog({
-				key: 'pluginsDialog', title: 'Plugins and settings', open: this.plugins,
+				key: 'downloadDialog', title: 'Save copy locally', open: this.downloadOpen,
+				modal: true, closeOutside: true, size: [440, 0],
+				onDismiss: safe(() => { this.downloadOpen = false; }),
+			},
+				new Column({ gap: 8 },
+					new Label(`From server: ${this.downloadRemotePath}`, { color: THEME.dim, textSize: 11 }),
+					new TextField({ key: 'downloadLocalField', text: this.downloadLocalText, size: [416, 0], onChange: (t) => { this.downloadLocalText = t; } }),
+					new Row({ gap: 8 },
+						new Button('Cancel', safe(() => { this.downloadOpen = false; })),
+						new Button('Save', safe(async () => {
+							const src = this.downloadRemotePath;
+							const dst = this.downloadLocalText.trim();
+							this.downloadOpen = false;
+							if (!dst || !app.backend?.isRemote) return;
+							app.say(`downloading ${src}…`);
+							await app.backend.downloadFile(src, dst);
+							app.say(`saved local copy to ${dst}`);
+						})),
+					),
+				),
+			),
+			new Dialog({
+				key: 'pluginsDialog', title: app.backend?.isRemote ? 'Remote server plugins and settings' : 'Plugins and settings', open: this.plugins,
 				modal: true, closeOutside: true, size: [520, 0],
 				onDismiss: safe(() => { this.plugins = false; }),
 			},
 				new Column({ gap: 8 },
-					new Label(`Plugins in ${llm.root}/plugins/ (changes apply on the next start)`, { color: THEME.dim, textSize: 11 }),
+					new Label(app.backend?.isRemote
+						? `Server: ${app.backend.url} (graphs and known_hosts remain local)`
+						: `Plugins in ${llm.root}/plugins/ (changes apply on the next start)`, { color: THEME.dim, textSize: 11 }),
 					...app.plugins.map((p) => new Column({ gap: 2 },
 						new Row({ gap: 10, cross: 'center' },
 							new Checkbox(p.name, p.enabled !== false, safe((on) => togglePlugin(p, on)), { key: `plugin:${p.name}` }),
@@ -427,15 +534,24 @@ export class Dialogs extends three.Widget {
 						p.error && new Label(p.error, { color: THEME.error, textSize: 11 }),
 					)),
 					new Rect({ size: [496, 1], color: THEME.border }),
+					new Checkbox('Use matrix cores', !!this.settingsMatrixCores, safe((on) => { this.settingsMatrixCores = on; this.update(); }), { key: 'matrixCores' }),
 					new Label('Step preview decoder (taef1 for Z-Image; empty for none)', { color: THEME.dim, textSize: 11 }),
 					new TextField({ key: 'previewVae', text: this.settingsText, size: [496, 0], onChange: (t) => { this.settingsText = t; } }),
 					new Row({ gap: 8 },
 						new Button('Close', safe(() => { this.plugins = false; })),
-						new Button('Save', safe(() => {
-							app.settings.preview_vae = this.settingsText.trim() || undefined;
-							app.saveSettings();
-							this.plugins = false;
-							app.say('settings saved');
+						new Button('Save', safe(async () => {
+							const vae = this.settingsText.trim();
+							if (app.backend?.isRemote) {
+								await app.backend.saveServerSettings({ preview_vae: vae, matrix_cores: !!this.settingsMatrixCores });
+								this.plugins = false;
+								app.say('server settings saved');
+							} else {
+								app.settings.preview_vae = vae || undefined;
+								app.settings.matrix_cores = !!this.settingsMatrixCores;
+								app.saveSettings();
+								this.plugins = false;
+								app.say('settings saved');
+							}
 						})),
 					),
 				),
@@ -446,6 +562,16 @@ export class Dialogs extends three.Widget {
 }
 
 function togglePlugin(p, on) {
+	if (app.backend?.isRemote) {
+		const disabled = new Set(app.backend.serverSettings.disabled_plugins ?? []);
+		if (on) disabled.delete(p.name);
+		else disabled.add(p.name);
+		p.enabled = on;
+		app.backend.saveServerSettings({ disabled_plugins: [...disabled] })
+			.catch((e) => app.say(`could not save server settings: ${e.message ?? e}`, true));
+		app.widgets.dialogs.update();
+		return;
+	}
 	const disabled = new Set(app.settings.disabled_plugins ?? []);
 	if (on) disabled.delete(p.name);
 	else disabled.add(p.name);

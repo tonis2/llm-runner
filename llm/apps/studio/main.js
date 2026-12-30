@@ -12,11 +12,10 @@
 // manager become Load image nodes.
 
 import { llm } from '/core/llm.js';
-import * as op from '/core/ops.js';
-import { setBreather } from '/core/gpu.js';
-import { loadPlugins, readSettings, writeText } from '/core/graph/plugins.js';
-import { app, run, cancel, dropImages } from './app.js';
-import { Doc, refreshTypes, defOf } from './doc.js';
+import { readSettings, writeText } from '/core/graph/plugins.js';
+import { app, run, runGraph, cancel, dropImages } from './app.js';
+import { Doc, refreshTypes, clearVaeFormats, defOf } from './doc.js';
+import { LocalBackend, RemoteBackend } from './backend.js';
 import { GraphCanvas } from './canvas.js';
 import { Palette, Inspector, StatusBar, Chrome, Dialogs, safe, removeSelected } from './panels.js';
 import { QueuePanel, addToQueue } from './queue.js';
@@ -32,31 +31,64 @@ function uiSize() {
 	return [Math.floor(r.width / scale), Math.floor(r.height / scale)];
 }
 
+function saveLastGraph(path) {
+	if (app.backend?.isRemote) {
+		app.settings.remotes = app.settings.remotes ?? {};
+		app.settings.remotes[app.backend.url] = { ...(app.settings.remotes[app.backend.url] ?? {}), last_graph: path };
+	} else {
+		app.settings.last_graph = path;
+	}
+	app.saveSettings();
+}
+
+function loadLastGraph() {
+	if (app.backend?.isRemote) {
+		return app.settings.remotes?.[app.backend.url]?.last_graph ?? null;
+	}
+	return app.settings.last_graph ?? `${llm.root}/apps/graph/templates/zimage-t2i.json`;
+}
+
+function applyDoc(graph, { path = null, template = false } = {}) {
+	dropImages();
+	app.doc = new Doc(graph);
+	app.doc.path = template ? null : path;
+	app.selected = null;
+	app.nodeState = {};
+	app.nodeOutputs = {};
+	if (!template && path) saveLastGraph(path);
+	app.widgets.canvas.autoFrame = true;
+	app.widgets.canvas.frame();
+	app.refresh();
+}
+
+function updateWindowTitle() {
+	try {
+		if (app.backend?.isRemote) {
+			const gpu = app.backend.gpuName ? ` (${app.backend.gpuName})` : '';
+			three.window.title = `llm-runner studio — ${app.backend.hostKey}${gpu}`;
+		} else {
+			three.window.title = 'llm-runner studio';
+		}
+	} catch { /* headless */ }
+}
+
 app.actions = {
 	newGraph() {
-		dropImages();
-		app.doc = new Doc();
-		app.selected = null;
-		app.nodeState = {};
+		applyDoc({ nodes: [] });
 		app.say('new graph');
-		app.refresh();
 	},
 
 	open(path, { template = false } = {}) {
 		const graph = JSON.parse(llm.readText(path));
-		dropImages();
-		app.doc = new Doc(graph);
-		app.doc.path = template ? null : path;
-		app.selected = null;
-		app.nodeState = {};
-		if (!template) {
-			app.settings.last_graph = path;
-			app.saveSettings();
-		}
-		app.widgets.canvas.autoFrame = true;
-		app.widgets.canvas.frame();
+		applyDoc(graph, { path, template });
 		app.say(`${template ? 'template' : 'opened'} ${path}`);
-		app.refresh();
+	},
+
+	async openTemplate(tpl) {
+		if (!tpl) return;
+		const graph = await app.backend.readTemplate(tpl);
+		applyDoc(graph, { template: true });
+		app.say(`template ${tpl.name}`);
 	},
 
 	save(path = app.doc.path) {
@@ -73,20 +105,64 @@ app.actions = {
 		writeText(path, text);
 		app.doc.path = path;
 		app.doc.dirty = false;
-		app.settings.last_graph = path;
-		app.saveSettings();
+		saveLastGraph(path);
 		app.say(`saved ${path}`);
+		app.refresh();
+	},
+
+	async reconnect() {
+		if (!app.backend?.isRemote) return;
+		app.say(`connecting to ${app.backend.url}…`);
+		try {
+			const info = await app.backend.connect();
+			app.plugins = info.plugins;
+			clearVaeFormats();
+			const types = refreshTypes(info.types);
+			updateWindowTitle();
+			const loaded = app.plugins.filter((p) => p.loaded).map((p) => p.name);
+			app.say(`connected to ${app.backend.hostKey} · ${loaded.join(', ')} · ${Object.keys(types).length} node types`);
+			if (info.activeJobId && !app.running) {
+				runGraph(app.doc.graph(), { attachJobId: info.activeJobId, show: true });
+			}
+		} catch (e) {
+			app.backend.connected = false;
+			const hint = e?.peerSha256 && !app.backend.remote.pin ? ` (use --pin ${e.peerSha256} to trust this server)` : '';
+			app.say(`could not connect to ${app.backend.url}: ${e.message ?? e}${hint}`, true);
+		}
 		app.refresh();
 	},
 };
 
 async function boot() {
 	app.settings = readSettings();
-	op.useMatrixCores(app.settings.matrix_cores ?? true);
-	// Long GPU work hands the window a frame between its layers.
-	setBreather(() => three.nextFrame());
-	app.plugins = await loadPlugins(llm.root, app.settings);
-	const types = refreshTypes();
+	const remote = globalThis.__llm_remote;
+	app.backend = remote ? new RemoteBackend(remote) : new LocalBackend();
+	Doc.vaeFormatOf = app.backend.isRemote ? (path) => {
+		const cached = app.backend.cachedVaeFormat(path);
+		if (cached !== undefined) return cached;
+		app.backend.fetchVaeFormat(path, () => app.changed());
+		return null;
+	} : null;
+
+	if (!app.backend.isRemote) {
+		const { setBreather } = await import('/core/gpu.js');
+		setBreather(() => three.nextFrame());
+	}
+
+	let activeJobId = null;
+	let types = {};
+	try {
+		const info = await app.backend.connect(app.settings);
+		app.plugins = info.plugins;
+		types = refreshTypes(info.types);
+		activeJobId = info.activeJobId;
+	} catch (e) {
+		app.plugins = [];
+		types = refreshTypes({});
+		const hint = e?.peerSha256 && !remote?.pin ? ` (use --pin ${e.peerSha256} to trust this server)` : '';
+		app.say(`could not connect to ${remote?.url ?? 'server'}: ${e.message ?? e}${hint}`, true);
+	}
+	updateWindowTitle();
 
 	app.widgets.canvas = new GraphCanvas();
 	app.widgets.palette = new Palette();
@@ -99,18 +175,25 @@ async function boot() {
 	chrome.resize(...uiSize());
 
 	const config = globalThis.__llm_config ?? {};
-	const first = config.graph ?? app.settings.last_graph ?? `${llm.root}/apps/graph/templates/zimage-t2i.json`;
+	const first = config.graph ?? loadLastGraph();
 	try {
 		if (first && llm.exists(first)) app.actions.open(first, { template: first.includes('/templates/') });
 	} catch (e) {
 		app.say(`could not open ${first}: ${e.message}`, true);
 	}
 	const loaded = app.plugins.filter((p) => p.loaded).map((p) => p.name);
-	if (!app.statusError) app.say(`plugins: ${loaded.join(', ')} · ${Object.keys(types).length} node types`);
+	if (!app.statusError) {
+		const prefix = app.backend.isRemote ? `connected to ${app.backend.hostKey} · ` : 'plugins: ';
+		app.say(`${prefix}${loaded.join(', ')} · ${Object.keys(types).length} node types`);
+	}
 
 	chrome.mount();
 	app.widgets.dialogs.mount();
 	app.widgets.canvas.frame();
+
+	if (activeJobId) {
+		runGraph(app.doc.graph(), { attachJobId: activeJobId, show: true });
+	}
 
 	three.systems.frame('studio.layout', () => chrome.resize(...uiSize()));
 	three.systems.frame('studio.drops', () => {

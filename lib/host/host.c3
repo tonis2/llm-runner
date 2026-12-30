@@ -48,7 +48,7 @@ import std::encoding::base64;
  (`host`); raise this when a verb is added or changes, so a newer core is
  refused with a reason instead of failing on a missing verb.
 *>
-const int API = 5;
+const int API = 6;
 
 // --- Handle tables ---------------------------------------------------------------
 
@@ -152,11 +152,16 @@ fn void? install(three::JsRuntime* runtime)
 	js.@bind(host, "meshVoxelize", &js_mesh_voxelize, runtime)!;
 	js.@bind(host, "meshFlexiCubes", &js_mesh_flexicubes, runtime)!;
 
+	js.@bind(host, "httpStart", &js_http_start, runtime)!;
+	js.@bind(host, "httpPoll", &js_http_poll, runtime)!;
+	js.@bind(host, "httpCancel", &js_http_cancel, runtime)!;
+
 	js.set(js.global(), "__llm", host)!;
 }
 
 fn void shutdown()
 {
+	http_client_shutdown();
 	foreach (&slot : models)
 	{
 		if (!slot.live) continue;
