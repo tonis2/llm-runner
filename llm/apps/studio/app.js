@@ -1,24 +1,23 @@
-// The studio's state, and the actions every panel shares. The widgets read it
-// in render(); anything that changes it calls `app.changed()` (the graph) or
-// `app.refresh()` (everything) so the widgets that show it draw again.
+// Studio v2 shared state, run/cancel helpers, and texture bookkeeping.
 
 import { llm, image } from '/core/llm.js';
 import { Cancelled } from '/core/graph/executor.js';
 import { writeSettings } from '/core/graph/plugins.js';
-import { Doc } from './doc.js';
+import { Doc, defOf } from './doc.js';
 import { LocalBackend } from './backend.js';
+import { DEFAULT_DRAWER_W, DEFAULT_INSPECTOR_W } from './theme.js';
 
 export const app = {
 	doc: new Doc(),
-	// The node the inspector shows, and every node selected with it (a box,
-	// Shift or Ctrl add to it), and a selected wire instead of either.
 	selected: null,
 	selection: new Set(),
 	selectedWire: null,
+	selectedGroup: null,
 	// Per node: 'running', 'done', 'cached' or 'error', for the last run.
 	nodeState: {},
-	// Per node: { tex, width, height } - its last picture (a sink's result, a
-	// sampler's preview, a loaded image).
+	// Per node: execution time in ms for the last run.
+	nodeTiming: {},
+	// Per node: { tex, width, height, img }.
 	images: {},
 	progress: null,
 	running: false,
@@ -32,20 +31,47 @@ export const app = {
 	executor: null,
 	widgets: {},
 
+	// Studio v2 shell & workflow state.
+	drawerTab: 'nodes', // 'nodes' | 'queue' | 'history' | 'templates' | null
+	drawerW: DEFAULT_DRAWER_W,
+	inspectorOpen: false,
+	inspectorW: DEFAULT_INSPECTOR_W,
+	snapToGrid: false,
+	showMinimap: true,
+	advancedOpen: new Set(),
+	clipboard: null,
+	history: [],
+	lightbox: {
+		open: false,
+		entryId: null,
+		compareId: null,
+		comparing: false,
+		split: 0.5,
+		zoom: 1,
+		pan: [0, 0],
+		dragging: null,
+		fallbackNode: null,
+	},
+	onOutput: null,
+
+	get leftTab() { return this.drawerTab; },
+	set leftTab(v) { this.drawerTab = v; },
+
 	select(id) {
 		if (this.selected === id && this.selection.size === (id ? 1 : 0)) return;
 		this.selected = id;
 		this.selection = new Set(id ? [id] : []);
 		this.selectedWire = null;
+		this.selectedGroup = null;
 		this.refresh();
 	},
 
-	// The graph changed: redraw the canvas and the inspector.
 	changed() {
 		const w = this.widgets;
 		if (w.canvas) w.canvas.version++;
 		if (w.inspector) w.inspector.update();
 		if (w.status) w.status.update();
+		if (w.chrome) w.chrome.update();
 	},
 
 	refresh() {
@@ -68,8 +94,6 @@ export const app = {
 	},
 };
 
-// A handler that reports instead of throwing: a throw inside a widget
-// callback stops that callback for good.
 export function safe(fn) {
 	return (...args) => {
 		try {
@@ -81,11 +105,10 @@ export function safe(fn) {
 	};
 }
 
-// Put a picture on a node: its texture is made once and replaced after that.
 export function setImage(id, img) {
 	const had = app.images[id];
 	const tex = three.ui.texture(img, had ? had.tex : 0);
-	app.images[id] = { tex, width: img.width, height: img.height };
+	app.images[id] = { tex, width: img.width, height: img.height, img };
 	app.changed();
 }
 
@@ -94,21 +117,11 @@ export function dropImages() {
 	app.images = {};
 }
 
-// ---------------------------------------------------------------------------
-// Running
-
-// Run the graph (or what `targets` need). Results stay cached between runs,
-// so changing the seed re-samples without reloading the model.
 export async function run(targets = null) {
 	if (app.running) return;
 	await runGraph(app.doc.graph(), { targets, show: true });
 }
 
-// Run `graph`, reporting as it goes, and say how it ended:
-// { status: 'done' | 'cancelled' | 'error', error, node, outputs, results }.
-// `label` goes before every status line; `show` puts the node states and
-// pictures on the open graph's nodes, which only makes sense when `graph` is
-// that graph.
 export async function runGraph(graph, { targets = null, label = '', show = true, attachJobId = null } = {}) {
 	if (app.running) return { status: 'error', error: 'already running', node: null, outputs: [] };
 	if (app.backend?.isRemote && !app.backend.connected) {
@@ -120,7 +133,10 @@ export async function runGraph(graph, { targets = null, label = '', show = true,
 	app.cancelRequested = false;
 	app.nodeState = {};
 	app.progress = null;
-	if (show) app.nodeOutputs = {};
+	if (show) {
+		app.nodeOutputs = {};
+		app.nodeTiming = {};
+	}
 	say(attachJobId ? `attached to remote job ${attachJobId}…` : 'running…');
 	const t0 = llm.now();
 	let current = null;
@@ -134,7 +150,10 @@ export async function runGraph(graph, { targets = null, label = '', show = true,
 				app.progress = { node: e.node, step: 0, total: 0 };
 				say(e.seed !== undefined ? `running ${e.node} (seed ${e.seed})…` : `running ${e.node}…`);
 			} else if (e.done) {
-				if (show) app.nodeState[e.node] = 'done';
+				if (show) {
+					app.nodeState[e.node] = 'done';
+					if (typeof e.ms === 'number') app.nodeTiming[e.node] = e.ms;
+				}
 				app.progress = null;
 			} else {
 				app.progress = { node: e.node, step: e.step, total: e.total };
@@ -150,13 +169,33 @@ export async function runGraph(graph, { targets = null, label = '', show = true,
 			? await app.backend.attach(attachJobId, { onProgress, cancelled: () => app.cancelRequested })
 			: await app.backend.run(graph, { targets, onProgress, cancelled: () => app.cancelRequested });
 		const { results, ran, cached } = runRes;
+		const nodeOutputs = runRes.nodeOutputs ?? {};
+		const docSnap = show ? app.doc.toJSON() : graph;
 		if (show) {
 			for (const id of cached) app.nodeState[id] = 'cached';
-			for (const [id, r] of Object.entries(results)) {
-				if (r && r.image && r.image.pixels) setImage(id, r.image);
-				else if (!app.backend.isRemote && r && typeof r.output === 'string' && /\.(png|jpe?g)$/i.test(r.output) && llm.exists(r.output)) setImage(id, image.load(r.output));
+			app.nodeOutputs = nodeOutputs;
+		}
+		for (const [id, r] of Object.entries(results)) {
+			let img = r?.image?.pixels ? r.image : null;
+			if (!img && !app.backend.isRemote && typeof r?.output === 'string' && /\.(png|jpe?g)$/i.test(r.output) && llm.exists(r.output)) {
+				img = image.load(r.output);
 			}
-			app.nodeOutputs = runRes.nodeOutputs ?? {};
+			if (show && img) setImage(id, img);
+			if (img && app.onOutput) {
+				const n = app.doc.node(id);
+				const outMeta = nodeOutputs[id] ?? {};
+				const localPath = outMeta.localPath ?? (typeof r?.output === 'string' && !app.backend.isRemote ? r.output : null);
+				const remotePath = outMeta.remotePath ?? (typeof r?.output === 'string' && app.backend.isRemote ? r.output : null);
+				app.onOutput({
+					nodeId: id,
+					nodeTitle: n ? defOf(n.type).title : id,
+					img,
+					localPath,
+					remotePath,
+					elapsedMs: app.nodeTiming[id] ?? (llm.now() - t0),
+					docSnapshot: docSnap,
+				});
+			}
 		}
 		const outputs = Array.isArray(runRes.outputs)
 			? runRes.outputs
@@ -191,12 +230,12 @@ export function cancel() {
 	}
 }
 
-// Let go of every model and result the runs have kept.
 export async function freeMemory() {
 	if (app.running) return;
 	try {
 		await app.backend.clearCache();
 		app.nodeState = {};
+		app.nodeTiming = {};
 		app.say(app.backend.isRemote ? 'freed cached models on the remote server' : 'freed the cached models and results');
 	} catch (e) {
 		app.say(`could not free memory: ${e.message ?? e}`, true);

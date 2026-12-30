@@ -1,15 +1,4 @@
-// llm-runner studio: build a pipeline out of nodes and run it.
-//
-//   llm-runner ui
-//
-// Every enabled plugin's nodes are in the list on the left; the canvas is the
-// graph; the right side edits the selected node. Graphs are the same JSON
-// `llm-runner run` takes, so a graph built here runs headless too.
-//
-// Keys: delete removes the selected node, ctrl+d duplicates it, ctrl+s saves,
-// ctrl+r runs, ctrl+e adds the graph as it is to the run queue, f frames the
-// graph, escape cancels a run (and the queue). Images dragged in from a file
-// manager become Load image nodes.
+// llm-runner Studio v2: canvas-first node editor for local and remote GPU graphs.
 
 import { llm } from '/core/llm.js';
 import { readSettings, writeText } from '/core/graph/plugins.js';
@@ -17,18 +6,33 @@ import { app, run, runGraph, cancel, dropImages } from './app.js';
 import { Doc, refreshTypes, clearVaeFormats, defOf } from './doc.js';
 import { LocalBackend, RemoteBackend } from './backend.js';
 import { GraphCanvas } from './canvas.js';
-import { Palette, Inspector, StatusBar, Chrome, Dialogs, safe, removeSelected } from './panels.js';
+import { Palette, HistoryPanel, TemplatesPanel, Inspector, StatusBar, Chrome, Dialogs, safe, removeSelected } from './panels.js';
 import { QueuePanel, addToQueue } from './queue.js';
+import { recordOutput } from './history.js';
+import { Lightbox, closeLightbox, stepLightbox } from './lightbox.js';
+import { CUI_THEME, CATEGORY_ACCENT } from './theme.js';
 
 try { three.window.title = 'llm-runner studio'; } catch { /* headless */ }
 
-// Lay the interface out in the window's points rather than its pixels, so it
-// is the same size on a high-density display.
 function uiSize() {
 	const r = three.renderSize();
 	const scale = Math.max(1, three.window.scale || 1);
 	if (Math.abs(three.ui.scale - scale) > 0.01) three.ui.scale = scale;
 	return [Math.floor(r.width / scale), Math.floor(r.height / scale)];
+}
+
+function registerCategoryIcons() {
+	Palette.icons = new Set();
+	for (const [cat, rgba] of Object.entries(CATEGORY_ACCENT)) {
+		try {
+			const name = `cat:${cat}`;
+			three.ui.icon(name, '<svg viewBox="-9 -9 18 18"><circle cx="0" cy="0" r="4.5" fill="currentColor"/></svg>', {
+				color: rgba,
+				dim: rgba,
+			});
+			Palette.icons.add(name);
+		} catch { /* icons optional in headless mocks */ }
+	}
 }
 
 function saveLastGraph(path) {
@@ -53,8 +57,12 @@ function applyDoc(graph, { path = null, template = false } = {}) {
 	app.doc = new Doc(graph);
 	app.doc.path = template ? null : path;
 	app.selected = null;
+	app.selection = new Set();
+	app.selectedWire = null;
+	app.selectedGroup = null;
 	app.nodeState = {};
 	app.nodeOutputs = {};
+	app.nodeTiming = {};
 	if (!template && path) saveLastGraph(path);
 	app.widgets.canvas.autoFrame = true;
 	app.widgets.canvas.frame();
@@ -134,6 +142,10 @@ app.actions = {
 };
 
 async function boot() {
+	three.ui.setTheme(CUI_THEME);
+	registerCategoryIcons();
+	app.onOutput = recordOutput;
+
 	app.settings = readSettings();
 	const remote = globalThis.__llm_remote;
 	app.backend = remote ? new RemoteBackend(remote) : new LocalBackend();
@@ -167,9 +179,12 @@ async function boot() {
 	app.widgets.canvas = new GraphCanvas();
 	app.widgets.palette = new Palette();
 	app.widgets.queue = new QueuePanel();
+	app.widgets.history = new HistoryPanel();
+	app.widgets.templates = new TemplatesPanel();
 	app.widgets.inspector = new Inspector();
 	app.widgets.status = new StatusBar();
 	app.widgets.dialogs = new Dialogs();
+	app.widgets.lightbox = new Lightbox();
 	const chrome = new Chrome();
 	app.widgets.chrome = chrome;
 	chrome.resize(...uiSize());
@@ -189,6 +204,7 @@ async function boot() {
 
 	chrome.mount();
 	app.widgets.dialogs.mount();
+	app.widgets.lightbox.mount();
 	app.widgets.canvas.frame();
 
 	if (activeJobId) {
@@ -202,22 +218,48 @@ async function boot() {
 	});
 
 	const ctrl = () => three.input.isDown('ctrl') || three.input.isDown('control');
+	const shift = () => three.input.isDown('shift');
+
+	three.onKeyDown('escape', safe(() => {
+		if (app.lightbox?.open) closeLightbox();
+		else cancel();
+	}));
+	three.onKeyDown('left', safe(() => { if (app.lightbox?.open) stepLightbox(-1); }));
+	three.onKeyDown('right', safe(() => { if (app.lightbox?.open) stepLightbox(1); }));
 	three.onKeyDown('delete', safe(removeSelected));
-	three.onKeyDown('escape', safe(cancel));
-	three.onKeyDown('f', safe(() => { if (!ctrl()) app.widgets.canvas.frame(); }));
 	three.onKeyDown('s', safe(() => { if (ctrl()) app.actions.save(); }));
 	three.onKeyDown('r', safe(() => { if (ctrl()) run(); }));
 	three.onKeyDown('e', safe(() => { if (ctrl()) addToQueue(); }));
-	three.onKeyDown('d', safe(() => {
-		if (!ctrl() || !app.selected) return;
-		const c = app.doc.duplicate(app.selected);
-		if (c) app.select(c.id);
+	three.onKeyDown('z', safe(() => {
+		if (!ctrl()) return;
+		app.widgets.canvas.command(shift() ? 'redo' : 'undo');
+	}));
+	three.onKeyDown('y', safe(() => { if (ctrl()) app.widgets.canvas.command('redo'); }));
+	three.onKeyDown('g', safe(() => { if (ctrl()) app.widgets.canvas.createGroupFromSelection(); }));
+	three.onKeyDown('m', safe(() => {
+		if (!ctrl()) return;
+		app.doc.checkpoint('mute');
+		app.doc.toggleMute(app.selection);
 		app.changed();
 	}));
+	three.onKeyDown('l', safe(() => {
+		if (!ctrl() || !shift()) return;
+		app.doc.checkpoint('tidy');
+		app.doc.autoLayout();
+		app.widgets.canvas.frame();
+		app.changed();
+		app.say('tidied layout');
+	}));
+	three.onKeyDown('i', safe(() => {
+		if (!ctrl()) return;
+		app.inspectorOpen = !app.inspectorOpen;
+		chrome.relayout();
+	}));
+	three.onKeyDown('d', safe(() => {
+		if (!ctrl()) return;
+		app.widgets.canvas.command('duplicate');
+	}));
 
-	// For checks without a person at the window: `shot=file.png` writes the
-	// interface once it has drawn, and `run=true` runs the graph first;
-	// `pick=node.input` opens that setting's file picker.
 	if (config.shot) {
 		(async () => {
 			for (let i = 0; i < 3; i++) await three.nextFrame();

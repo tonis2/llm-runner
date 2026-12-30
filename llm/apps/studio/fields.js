@@ -1,107 +1,188 @@
-// The editor for one setting, built the same way inside a node card and in the
-// inspector: a switch for BOOL, a dropdown for ENUM, a number field (with a new
-// random seed beside `seed`), a path with a file picker, and text - a box of
-// lines when the input is multi-line.
+// Compact single-line editors for Studio v2: scrubbable DragFloat for numbers,
+// basename-only file pills on cards (full editable path in Inspector), inline
+// labelled ENUM selects on cards, and advanced-param visibility helpers.
 
 import { llm } from '/core/llm.js';
 import { app, safe } from './app.js';
 import { THEME } from './theme.js';
 
-const { Row, TextField, Select, Checkbox, Button } = three.ui;
+const { Row, TextField, Select, Checkbox, Button, Label, DragFloat, Tooltip } = three.ui;
 
-// Text typed into a number field that does not read back as the number it
-// holds ("-", "0.", "1.50"), by node and input, with the value it held then,
-// so the field keeps showing it until the value changes.
-const drafts = new Map();
-const lastFixedSeeds = new Map();
+const PRIMARY_INPUTS = new Set([
+	'prompt', 'path', 'weights', 'width', 'height', 'steps', 'seed', 'cfg',
+	'strength', 'resolution', 'mode', 'vertices', 'lora', 'positive', 'negative',
+]);
 
-function draftText(draftKey, v) {
-	const d = drafts.get(draftKey);
-	if (d && Object.is(d.value, v)) return d.text;
-	drafts.delete(draftKey);
-	return v === undefined ? '' : String(v);
+const FORCE_ADVANCED = new Set(['cfg_rescale', 'merge_lora', 'text_pad']);
+
+export function baseName(path) {
+	if (!path) return '';
+	return String(path).replace(/\\/g, '/').split('/').pop() || String(path);
 }
 
-// `width` and `height` are in points on screen; `textSize` scales the whole
-// editor, which is how a node's editors follow the zoom.
-export function editor(n, input, { key, width, height = 0, textSize = 12 }) {
+export function isAdvancedInput(def, input, isRemote = false) {
+	if (input.name === 'save_to') return !isRemote;
+	if (FORCE_ADVANCED.has(input.name)) return true;
+	if (!input.optional) return false;
+	return !PRIMARY_INPUTS.has(input.name);
+}
+
+export function visibleCardInputs(n, def, showAdvanced = false, isRemote = false) {
+	const shown = [];
+	let hiddenCount = 0;
+	for (const input of def.inputs ?? []) {
+		if (!['STRING', 'INT', 'FLOAT', 'BOOL', 'ENUM', 'PATH'].includes(input.type)) continue;
+		const v = n.params?.[input.name];
+		if (v !== null && typeof v === 'object' && !Array.isArray(v) && typeof v.from === 'string') continue;
+		if (Array.isArray(v) && v.length > 0 && v.every((x) => x && typeof x.from === 'string')) continue;
+		const isDefault = v === undefined || v === input.default;
+		const adv = isAdvancedInput(def, input, isRemote);
+		if (adv && isDefault && !showAdvanced) {
+			hiddenCount++;
+			continue;
+		}
+		shown.push(input);
+	}
+	return { shown, hiddenCount };
+}
+
+export function paramRange(input) {
+	const name = input.name;
+	if (name === 'steps') return { min: 1, max: 150, step: 1, decimals: 0, speed: 0.25 };
+	if (name === 'width' || name === 'height') return { min: 0, max: 4096, step: 16, decimals: 0, speed: 2.0 };
+	if (name === 'resolution') return { min: 256, max: 2048, step: 32, decimals: 0, speed: 2.0 };
+	if (name === 'cfg') return { min: 0, max: 20, step: 0.1, decimals: 2, speed: 0.05 };
+	if (name === 'strength') return { min: 0, max: 1, step: 0.01, decimals: 2, speed: 0.005 };
+	if (name === 'seed') return { min: 0, max: 0, step: 1, decimals: 0, speed: 1.0 };
+	if (name === 'vertices') return { min: 100, max: 50000, step: 100, decimals: 0, speed: 20.0 };
+	if (input.type === 'INT') return { min: input.min ?? 0, max: input.max ?? 0, step: 1, decimals: 0, speed: 0.5 };
+	return { min: input.min ?? 0, max: input.max ?? 0, step: 0.05, decimals: 2, speed: 0.02 };
+}
+
+const lastFixedSeeds = new Map();
+
+export function editor(n, input, { key, width, height = 0, textSize = 12, compact = false }) {
 	const v = n.params[input.name] ?? input.default;
-	const set = (value) => { app.doc.setParam(n.id, input.name, value); app.changed(); };
+	const setLive = (value) => { app.doc.setParam(n.id, input.name, value); app.changed(); };
+	const setDiscrete = (value) => {
+		app.doc.checkpoint(`edit ${n.id}.${input.name}`);
+		app.doc.setParam(n.id, input.name, value);
+		app.changed();
+	};
 	const draftKey = `${n.id}:${input.name}`;
-	const side = Math.round(textSize * 2.1); // a square button beside a field
-	const gap = Math.max(2, Math.round(textSize / 3));
-	const button = (label, onClick, extra = {}) => new Button(label, safe(onClick), {
-		key: `${key}:button`, size: [side, height || side], textSize, ...extra,
-	});
+	const btnH = height || 24;
+	const side = 24;
+	const gap = 4;
 
 	switch (input.type) {
 		case 'BOOL':
-			return new Checkbox(input.name, !!v, safe(set), { key, textSize });
+			return new Checkbox(input.name, !!v, safe(setDiscrete), { key, textSize });
 		case 'ENUM': {
 			const options = input.options ?? [];
-			return new Select(options, Math.max(0, options.indexOf(String(v))), safe((i) => set(options[i])), {
-				key, size: [width, 0], textSize,
-			});
+			const selected = Math.max(0, options.indexOf(String(v)));
+			if (!compact) {
+				return new Select(options, selected, safe((i) => setDiscrete(options[i])), {
+					key, size: [width, 0], textSize,
+				});
+			}
+			const labelW = Math.round(width * 0.38);
+			const selectW = Math.max(60, width - labelW - gap);
+			return new Row({ gap, cross: 'center', size: [width, 24] },
+				new Label(input.name, { textSize: 11, color: THEME.dim, size: [labelW, 18] }),
+				new Select(options, selected, safe((i) => setDiscrete(options[i])), {
+					key, size: [selectW, 0], textSize: 11,
+				}),
+			);
 		}
 		case 'INT':
 		case 'FLOAT': {
+			const range = paramRange(input);
 			const seed = input.name === 'seed';
 			const auto = seed && typeof v === 'number' && v < 0;
-			const autoW = Math.round(textSize * 3.8);
-			const field = new TextField({
+			const autoW = 38;
+			const fieldW = seed ? Math.max(72, width - side - autoW - 2 * gap) : width;
+			const numVal = Number.isFinite(Number(v)) ? Number(v) : 0;
+			const coerceNum = (val) => (input.type === 'INT' ? Math.round(val) : Math.round(val * 1000) / 1000);
+			const drag = new DragFloat({
 				key,
-				text: draftText(draftKey, v),
-				size: [seed ? width - side - autoW - 2 * gap : width, 0],
+				label: input.name,
+				value: numVal,
+				min: range.min,
+				max: range.max,
+				speed: range.speed,
+				step: range.step,
+				decimals: range.decimals,
+				size: [fieldW, btnH],
 				textSize,
-				onChange: safe((t) => {
-					const x = Number(t);
-					if (t.trim() !== '' && Number.isFinite(x)) {
-						const value = input.type === 'INT' ? Math.trunc(x) : x;
-						if (String(value) === t) drafts.delete(draftKey);
-						else drafts.set(draftKey, { text: t, value });
-						set(value);
-					} else {
-						drafts.set(draftKey, { text: t, value: v });
-						app.changed();
-					}
+				onChange: safe((val) => {
+					app.doc.beginFieldEdit();
+					setLive(coerceNum(val));
+				}),
+				onCommit: safe((val) => {
+					setLive(coerceNum(val));
+					app.doc.endFieldEdit(`edit ${n.id}.${input.name}`);
 				}),
 			});
-			if (!seed) return field;
-			return new Row({ gap, cross: 'center' }, field,
-				button('↻', () => {
-					drafts.delete(draftKey);
+			if (!seed) return drag;
+			return new Row({ gap, cross: 'center' },
+				drag,
+				new Tooltip('Random seed', new Button('↻', safe(() => {
 					const next = llm.randomSeed();
 					lastFixedSeeds.set(draftKey, next);
-					set(next);
-				}),
-				button('Auto', () => {
-					drafts.delete(draftKey);
+					setDiscrete(next);
+				}), { key: `${key}:rand`, size: [side, btnH], textSize })),
+				new Tooltip('Toggle random seed per run (-1)', new Button('Auto', safe(() => {
 					if (auto) {
-						set(lastFixedSeeds.get(draftKey) ?? llm.randomSeed());
+						setDiscrete(lastFixedSeeds.get(draftKey) ?? llm.randomSeed());
 					} else {
 						lastFixedSeeds.set(draftKey, v);
-						set(-1);
+						setDiscrete(-1);
 					}
-				}, {
+				}), {
 					key: `${key}:auto`,
-					size: [autoW, height || side],
+					size: [autoW, btnH],
+					textSize: 10,
 					...(auto ? { color: THEME.accent } : {}),
-				}),
+				})),
 			);
 		}
-		case 'PATH':
+		case 'PATH': {
+			const pick = () => app.widgets.dialogs.pickFile(n.id, input);
+			if (compact) {
+				const shown = v ? baseName(v) : `Choose ${input.kind || 'file'}…`;
+				const maxChars = Math.max(12, Math.floor((width - side - gap - 14) / 6.3));
+				const clipped = shown.length > maxChars ? `${shown.slice(0, maxChars - 1)}…` : shown;
+				return new Tooltip(v || `Choose ${input.kind || 'file'}`,
+					new Row({ gap, cross: 'center' },
+						new Button(clipped, safe(pick), {
+							key: `${key}:pill`,
+							size: [width - side - gap, btnH],
+							textSize: 11,
+							textColor: v ? THEME.text : THEME.dim,
+						}),
+						new Button('…', safe(pick), { key: `${key}:button`, size: [side, btnH], textSize }),
+					),
+				);
+			}
 			return new Row({ gap, cross: 'center' },
 				new TextField({
 					key, text: v ?? '', size: [width - side - gap, 0], textSize, placeholder: input.kind ?? 'path',
-					onChange: safe((t) => set(t || undefined)),
+					onChange: safe((t) => { app.doc.beginFieldEdit(); setLive(t || undefined); }),
+					onSubmit: safe(() => app.doc.endFieldEdit(`edit ${n.id}.${input.name}`)),
 				}),
-				button('…', () => app.widgets.dialogs.pickFile(n.id, input)),
+				new Button('…', safe(pick), { key: `${key}:button`, size: [side, btnH], textSize }),
 			);
+		}
 		default:
 			return new TextField({
-				key, text: v ?? '', size: [width, input.multiline ? height : 0], textSize,
-				multiline: !!input.multiline, placeholder: input.name,
-				onChange: safe((t) => set(t)),
+				key,
+				text: v ?? '',
+				size: [width, input.multiline ? height : 0],
+				textSize,
+				multiline: !!input.multiline,
+				placeholder: input.multiline ? 'Enter prompt…' : input.name,
+				onChange: safe((t) => { app.doc.beginFieldEdit(); setLive(t); }),
+				onSubmit: safe(() => app.doc.endFieldEdit(`edit ${n.id}.${input.name}`)),
 			});
 	}
 }

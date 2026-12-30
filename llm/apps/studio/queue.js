@@ -1,21 +1,13 @@
-// The run queue: snapshots of the graph - prompt, images, every setting - put
-// aside with "Add to queue" and run one after another with "Run queue". The
-// models stay loaded between items, as they do between runs, so a queue of
-// prompts on one graph only encodes and samples again.
-//
-// An item that fails stops the queue and stays first in line, so fixing it
-// (Load, edit, Update) and pressing Run queue again carries on from it.
-// Cancel stops the queue too, and the item it stopped goes back to waiting.
+// The run queue: snapshots of the graph run one after another, keeping models
+// loaded between items. Adapts cleanly to the resizable drawer width in Studio v2.
 
 import { llm, image } from '/core/llm.js';
 import { app, runGraph, safe, dropImages } from './app.js';
 import { Doc, defOf, isWire } from './doc.js';
-import { THEME, PALETTE_W } from './theme.js';
+import { THEME, DEFAULT_DRAWER_W } from './theme.js';
 
 const { Padding, Column, Row, Clip, Drawing, Label, Button } = three.ui;
 
-// A line cut to `width` points with an ellipsis, remembered: the cards draw
-// the same few strings on every render.
 const clipCache = new Map();
 function clip(text, width, size) {
 	const key = `${size}|${width | 0}|${text}`;
@@ -34,12 +26,9 @@ function clip(text, width, size) {
 
 const CARD_H = 64;
 const CARD_GAP = 6;
-const THUMB = 56;
-const LIST_W = PALETTE_W - 16;
-const BUTTON_H = 30;
-// Everything in the panel but the list: its padding, the title and the three
-// rows of buttons, with the gaps between them.
-const CONTROLS_H = 16 + 26 + 3 * BUTTON_H + 4 * 8;
+const THUMB = 54;
+const BUTTON_H = 26;
+const CONTROLS_H = 20 + 24 + 2 * BUTTON_H + 3 * 8;
 
 app.queue = [];
 app.queueRunning = false;
@@ -54,17 +43,12 @@ export function queueCounts() {
 	return { total: q.length, runnable: q.filter(runnable).length, done: q.filter((i) => i.status === 'done').length };
 }
 
-// ---------------------------------------------------------------------------
-// What an item shows
-
 function settingOf(n, name) {
 	const v = n.params[name];
 	if (v !== undefined) return v;
 	return defOf(n.type)?.inputs.find((i) => i.name === name)?.default;
 }
 
-// The prompt the sampler is conditioned on: the text of the node wired into a
-// `positive` input, else the first prompt in the graph.
 function promptOf(nodes) {
 	const byId = new Map(nodes.map((n) => [n.id, n]));
 	for (const n of nodes) {
@@ -94,7 +78,6 @@ function freeThumb(item) {
 	item.thumb = null;
 }
 
-// A small picture for the card: `img`, or the image at a path.
 function setThumb(item, img) {
 	try {
 		if (typeof img === 'string') {
@@ -117,24 +100,17 @@ function setThumb(item, img) {
 		const small = image.resize(img, w, h);
 		const tex = three.ui.texture(small, item.thumb ? item.thumb.tex : 0);
 		item.thumb = { tex, width: w, height: h };
-	} catch {
-		// No picture is fine; the card says what it is in words.
-	}
+	} catch { /* no thumbnail is fine */ }
 }
 
-// The open graph, frozen: its nodes with positions (so Load gives back the
-// same layout), deep-copied because the doc hands out its live params.
 function snapshot() {
 	return JSON.parse(JSON.stringify(app.doc.toJSON()));
 }
 
-// What the executor runs: the nodes without their positions.
 function graphOf(item) {
-	return { nodes: item.doc.nodes.map((n) => ({ id: n.id, type: n.type, params: n.params })) };
+	return { nodes: item.doc.nodes.map((n) => ({ id: n.id, type: n.type, params: n.params, ...(n.muted ? { muted: true } : {}) })) };
 }
 
-// Whether `doc` (a snapshot) is the open graph's nodes, so a run of it can
-// light up the canvas.
 function sameShape(doc) {
 	const open = app.doc.nodes;
 	return doc.nodes.length === open.length && doc.nodes.every((n) => app.doc.node(n.id)?.type === n.type);
@@ -144,9 +120,6 @@ function warnings(doc) {
 	const fixed = doc.nodes.filter((n) => n.type === 'core.save_image' && !String(settingOf(n, 'path') ?? '').includes('#'));
 	return fixed.length ? ` · ${fixed.map((n) => n.id).join(', ')} saves to one path, so each item will overwrite it (add # to number them)` : '';
 }
-
-// ---------------------------------------------------------------------------
-// Actions
 
 export function addToQueue() {
 	if (app.doc.nodes.length === 0) return app.say('nothing to queue: the graph is empty', true);
@@ -170,8 +143,6 @@ export async function runQueue() {
 	try {
 		let item;
 		let ran = 0;
-		// Looked up again each time round, so items added, moved or removed
-		// while the queue runs are taken as they are then.
 		while (!app.queueStopAfter && (item = app.queue.find(runnable))) {
 			item.status = 'running';
 			item.error = null;
@@ -214,7 +185,6 @@ function selected() {
 	return app.queue.find((i) => i.id === app.queueSelected) ?? null;
 }
 
-// The selected item, unless it is the one running.
 function editable() {
 	const item = selected();
 	if (!item) { app.say('select a queued item first', true); return null; }
@@ -285,40 +255,24 @@ export function clearDone() {
 	app.refresh();
 }
 
-// ---------------------------------------------------------------------------
-// The panel
-
-// One of `per` buttons sharing a row of the list's width.
-function button(label, onClick, per, key) {
-	const w = Math.floor((LIST_W - 6 * (per - 1)) / per);
-	return new Button(label, safe(onClick), { key, size: [w, BUTTON_H], textSize: 12 });
-}
-
 const STATUS_COLOR = { pending: THEME.dim, running: THEME.running, done: THEME.cached, error: THEME.error };
 
 export class QueuePanel extends three.Widget {
 	constructor() {
 		super();
+		this.width = DEFAULT_DRAWER_W;
 		this.height = 400;
 		this.scroll = 0;
 	}
 
-	listHeight() {
-		return Math.max(this.height - CONTROLS_H, CARD_H);
-	}
-
-	contentHeight() {
-		return app.queue.length * (CARD_H + CARD_GAP);
-	}
-
-	clampScroll() {
-		this.scroll = Math.max(0, Math.min(this.scroll, this.contentHeight() - this.listHeight()));
-	}
+	listW() { return Math.max(120, this.width - 20); }
+	listHeight() { return Math.max(this.height - CONTROLS_H, CARD_H); }
+	contentHeight() { return app.queue.length * (CARD_H + CARD_GAP); }
+	clampScroll() { this.scroll = Math.max(0, Math.min(this.scroll, this.contentHeight() - this.listHeight())); }
 
 	pointer(e) {
 		if (e.phase === 'wheel') {
 			if (!e.wheel) return;
-			// A notch is 1 on X11 and about 15 points on Wayland: a card a notch.
 			this.scroll -= Math.max(-1, Math.min(1, e.wheel)) * (CARD_H + CARD_GAP);
 			this.clampScroll();
 		} else if (e.phase === 'down' && e.button === 0) {
@@ -332,17 +286,16 @@ export class QueuePanel extends three.Widget {
 	}
 
 	ops() {
-		const W = LIST_W;
+		const W = this.listW();
 		const H = this.listHeight();
 		const ops = [{ op: 'rect', at: [0, 0], size: [W, H], radius: THEME.radius, color: THEME.body }];
 		if (app.queue.length === 0) {
-			ops.push({ op: 'text', at: [10, 12], text: 'Nothing queued.', size: 12, color: THEME.dim });
-			ops.push({ op: 'text', at: [10, 32], text: 'Set up a prompt and press', size: 11, color: THEME.dim });
-			ops.push({ op: 'text', at: [10, 48], text: 'Add to queue (ctrl+e).', size: 11, color: THEME.dim });
+			ops.push({ op: 'text', at: [12, 14], text: 'Nothing queued.', size: 12, color: THEME.dim });
+			ops.push({ op: 'text', at: [12, 34], text: 'Press + Queue (Ctrl+E) to batch.', size: 11, color: THEME.dim });
 			return ops;
 		}
 		const tx = 10 + THUMB + 8;
-		const tw = W - tx - 6;
+		const tw = W - tx - 8;
 		app.queue.forEach((item, i) => {
 			const y = i * (CARD_H + CARD_GAP) - this.scroll;
 			if (y + CARD_H < 0 || y > H) return;
@@ -352,15 +305,15 @@ export class QueuePanel extends three.Widget {
 				op: 'rect', at: [0, y], size: [W, CARD_H], radius: THEME.radius,
 				color: sel ? THEME.hover : THEME.node, borderColor: sel ? THEME.accent : THEME.border, borderWidth: 1,
 			});
-			ops.push({ op: 'rect', at: [0, y], size: [4, CARD_H], radius: 2, color });
+			ops.push({ op: 'rect', at: [0, y + 4], size: [3, CARD_H - 8], radius: 1.5, color });
 			const t = item.thumb;
 			if (t) {
-				ops.push({ op: 'image', at: [10 + (THUMB - t.width) / 2, y + 4 + (THUMB - t.height) / 2], size: [t.width, t.height], texture: t.tex, radius: 3 });
+				ops.push({ op: 'image', at: [10 + (THUMB - t.width) / 2, y + 5 + (THUMB - t.height) / 2], size: [t.width, t.height], texture: t.tex, radius: 4 });
 			} else {
-				ops.push({ op: 'rect', at: [10, y + 4], size: [THUMB, THUMB], radius: 3, color: THEME.body });
+				ops.push({ op: 'rect', at: [10, y + 5], size: [THUMB, THUMB], radius: 4, color: THEME.body });
 			}
 			const head = `#${i + 1} · ${item.status === 'error' ? 'failed' : item.status}`;
-			ops.push({ op: 'text', at: [tx, y + 5], text: head, size: 11, color: item.status === 'pending' ? THEME.dim : color });
+			ops.push({ op: 'text', at: [tx, y + 6], text: head, size: 11, color: item.status === 'pending' ? THEME.dim : color });
 			ops.push({ op: 'text', at: [tx, y + 23], text: clip(item.prompt || '(no prompt)', tw, 12), size: 12, color: THEME.text });
 			const names = item.inputs.map((p) => p.split('/').pop()).join(', ');
 			const last = item.status === 'error'
@@ -375,30 +328,28 @@ export class QueuePanel extends three.Widget {
 
 	render() {
 		this.clampScroll();
+		const W = this.listW();
 		const { total, runnable: k, done } = queueCounts();
-		const summary = total ? `${k} to run${done ? ` · ${done} done` : ''}` : '';
-		return new Padding({ insets: 8 },
+		const summary = total ? `${k} waiting${done ? ` · ${done} done` : ''}` : '';
+		const btn = (label, onClick, w, key) => new Button(label, safe(onClick), { key, size: [w, BUTTON_H], textSize: 11 });
+		const w3 = Math.floor((W - 12) / 3);
+		return new Padding({ insets: 10 },
 			new Column({ gap: 8 },
-				new Row({ gap: 8, cross: 'center' },
+				new Row({ gap: 8, cross: 'center', main: 'between', size: [W, 20] },
 					new Label('Queue', { textSize: 13 }),
 					new Label(summary, { color: THEME.dim, textSize: 11 }),
 				),
-				new Clip({ size: [LIST_W, this.listHeight()] },
-					new Drawing({ key: 'queueList', size: [LIST_W, this.listHeight()], ops: this.ops(), onPointer: (e) => this.pointer(e) })),
+				new Clip({ size: [W, this.listHeight()] },
+					new Drawing({ key: 'queueList', size: [W, this.listHeight()], ops: this.ops(), onPointer: (e) => this.pointer(e) })),
 				new Row({ gap: 6 },
-					app.queueRunning
-						? button(app.queueStopAfter ? 'Stopping…' : 'Stop after this', stopQueueAfterCurrent, 2, 'queueRun')
-						: button('Run queue', runQueue, 2, 'queueRun'),
-					button('Clear done', clearDone, 2, 'queueClear'),
+					btn('Load', loadItem, w3, 'queueLoad'),
+					btn('Update', updateItem, w3, 'queueUpdate'),
+					btn('Remove', removeItem, w3, 'queueRemove'),
 				),
 				new Row({ gap: 6 },
-					button('Load', loadItem, 3, 'queueLoad'),
-					button('Update', updateItem, 3, 'queueUpdate'),
-					button('Remove', removeItem, 3, 'queueRemove'),
-				),
-				new Row({ gap: 6 },
-					button('Move up', () => moveItem(-1), 2, 'queueUp'),
-					button('Move down', () => moveItem(1), 2, 'queueDown'),
+					btn('↑ Up', () => moveItem(-1), w3, 'queueUp'),
+					btn('↓ Down', () => moveItem(1), w3, 'queueDown'),
+					btn('Clear done', clearDone, w3, 'queueClear'),
 				),
 			),
 		);

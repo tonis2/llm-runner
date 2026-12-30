@@ -100,7 +100,7 @@ export function normalizeGraph(graph) {
 			if (ws) wires[k] = ws.map((w) => splitWire(w.from, `${n.id}.${k}`));
 			else params[k] = v;
 		}
-		nodes.set(n.id, { id: n.id, type: n.type, params, wires, pos: n.pos });
+		nodes.set(n.id, { id: n.id, type: n.type, params, wires, pos: n.pos, muted: !!n.muted });
 	}
 	for (const e of graph.edges ?? []) {
 		const [fromNode, fromPort] = e.from;
@@ -117,6 +117,64 @@ function disposeValues(outputs, seen = new Set()) {
 		if (v && typeof v.dispose === 'function' && !seen.has(v)) {
 			seen.add(v);
 			v.dispose();
+		}
+	}
+}
+
+function resolveBypassed(g, defs) {
+	const mutedIds = new Set();
+	for (const n of g.nodes.values()) if (n.muted) mutedIds.add(n.id);
+	if (mutedIds.size === 0) return;
+
+	const passThrough = (nodeId, portName, seen = new Set()) => {
+		const key = `${nodeId}.${portName}`;
+		if (seen.has(key)) throw new Error(`the graph has a bypass cycle through ${nodeId}`);
+		const n = g.nodes.get(nodeId);
+		const def = defs.get(nodeId);
+		const out = def.outputs.find((o) => o.name === portName);
+		if (!out) return null;
+		const match = def.inputs.find((inp) => {
+			if (!n.wires[inp.name]?.length) return false;
+			if (inp.type !== out.type) return false;
+			if (inp.kind && out.kind && inp.kind !== out.kind) return false;
+			return true;
+		});
+		if (!match) return null;
+		const nextSeen = new Set(seen);
+		nextSeen.add(key);
+		const outWires = [];
+		for (const w of n.wires[match.name]) {
+			if (mutedIds.has(w.node)) {
+				const up = passThrough(w.node, w.port, nextSeen);
+				if (up) outWires.push(...up);
+			} else {
+				outWires.push(w);
+			}
+		}
+		return outWires;
+	};
+
+	for (const n of g.nodes.values()) {
+		if (n.muted) continue;
+		const def = defs.get(n.id);
+		for (const [inName, ws] of Object.entries(n.wires)) {
+			const inp = def.inputs.find((i) => i.name === inName);
+			if (!inp) continue;
+			const next = [];
+			for (const w of ws) {
+				if (!mutedIds.has(w.node)) {
+					next.push(w);
+					continue;
+				}
+				const up = passThrough(w.node, w.port);
+				if (up && up.length > 0) {
+					next.push(...up);
+				} else if (!inp.optional && !inp.many) {
+					throw new Error(`${n.id}.${inName} cannot bypass muted node ${w.node}: no matching input to pass through`);
+				}
+			}
+			if (next.length > 0) n.wires[inName] = next;
+			else delete n.wires[inName];
 		}
 	}
 }
@@ -141,8 +199,15 @@ export class Executor {
 		const g = normalizeGraph(graph);
 		const defs = new Map();
 		for (const n of g.nodes.values()) defs.set(n.id, nodeType(n.type));
-		const goal = targets ?? [...g.nodes.values()].filter((n) => defs.get(n.id).output).map((n) => n.id);
-		if (goal.length === 0) throw new Error('the graph has nothing to run for: no save or preview node');
+		resolveBypassed(g, defs);
+		let goal = targets;
+		if (!goal) {
+			const sinks = [...g.nodes.values()].filter((n) => defs.get(n.id).output);
+			goal = sinks.filter((n) => !n.muted).map((n) => n.id);
+			if (goal.length === 0) {
+				throw new Error(sinks.length > 0 ? 'all output nodes are muted' : 'the graph has nothing to run for: no save or preview node');
+			}
+		}
 
 		// Dependency order, inputs in the order the node declares them.
 		const order = [];
