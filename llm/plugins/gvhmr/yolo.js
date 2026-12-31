@@ -50,39 +50,45 @@ export function getBbxXysFromXyxy(xyxy, L, baseEnlarge = 1.2) {
 
 // Letterbox an 8-bit image to 640x640 (pad value 114/255) and return NCHW [3, 640, 640] F32 in [0, 1].
 function letterbox(img) {
-	const { width: W, height: H, channels: ch, pixels } = img;
+	const { width: W, height: H } = img;
 	const scale = Math.min(INPUT_SIZE / W, INPUT_SIZE / H);
 	const newW = Math.max(1, Math.round(W * scale));
 	const newH = Math.max(1, Math.round(H * scale));
 	const padX = Math.floor((INPUT_SIZE - newW) * 0.5);
 	const padY = Math.floor((INPUT_SIZE - newH) * 0.5);
-	const plane = INPUT_SIZE * INPUT_SIZE;
-	const floats = new Float32Array(3 * plane);
-	floats.fill(114 / 255);
-	const inv255 = 1 / 255;
-	const sx = W / newW, sy = H / newH;
-	for (let y = 0; y < newH; y++) {
-		const fy0 = Math.max(0, Math.min(H - 1, (y + 0.5) * sy - 0.5));
-		const y0 = Math.floor(fy0);
-		const y1 = Math.min(H - 1, y0 + 1);
-		const wy = fy0 - y0;
-		const dstRow = (y + padY) * INPUT_SIZE + padX;
-		for (let x = 0; x < newW; x++) {
-			const fx0 = Math.max(0, Math.min(W - 1, (x + 0.5) * sx - 0.5));
-			const x0 = Math.floor(fx0);
-			const x1 = Math.min(W - 1, x0 + 1);
-			const wx = fx0 - x0;
-			const w00 = (1 - wx) * (1 - wy), w01 = wx * (1 - wy), w10 = (1 - wx) * wy, w11 = wx * wy;
-			const i00 = (y0 * W + x0) * ch, i01 = (y0 * W + x1) * ch;
-			const i10 = (y1 * W + x0) * ch, i11 = (y1 * W + x1) * ch;
-			const d = dstRow + x;
-			for (let c = 0; c < 3; c++) {
-				const cc = ch === 1 ? 0 : c;
-				const v = w00 * pixels[i00 + cc] + w01 * pixels[i01 + cc] + w10 * pixels[i10 + cc] + w11 * pixels[i11 + cc];
-				floats[c * plane + d] = v * inv255;
+	const src = newW === W && newH === H ? img : llm.image.resize(img, newW, newH);
+	const canvas = new Uint8Array(INPUT_SIZE * INPUT_SIZE * 3);
+	canvas.fill(114);
+	const { pixels, channels: ch } = src;
+	if (ch === 3) {
+		const rowBytes = newW * 3;
+		const dstStride = INPUT_SIZE * 3;
+		const dstX = padX * 3;
+		for (let y = 0; y < newH; y++) {
+			const s = y * rowBytes;
+			canvas.set(pixels.subarray(s, s + rowBytes), (y + padY) * dstStride + dstX);
+		}
+	} else {
+		for (let y = 0; y < newH; y++) {
+			const dstRow = ((y + padY) * INPUT_SIZE + padX) * 3;
+			const srcRow = y * newW * ch;
+			for (let x = 0; x < newW; x++) {
+				const s = srcRow + x * ch;
+				const d = dstRow + x * 3;
+				if (ch === 1 || ch === 2) {
+					const g = pixels[s];
+					canvas[d] = g;
+					canvas[d + 1] = g;
+					canvas[d + 2] = g;
+				} else {
+					canvas[d] = pixels[s];
+					canvas[d + 1] = pixels[s + 1];
+					canvas[d + 2] = pixels[s + 2];
+				}
 			}
 		}
 	}
+	const floats = llm.image.toTensor({ width: INPUT_SIZE, height: INPUT_SIZE, channels: 3, pixels: canvas }, 'unit');
 	return { floats, scale, padX, padY };
 }
 

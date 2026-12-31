@@ -240,7 +240,65 @@ async function testNodeRegistration() {
 	llm.print('  ok Studio node registration & wire compatibility');
 }
 
+function assertThrows(fn, msg) {
+	let threw = false;
+	try { fn(); } catch { threw = true; }
+	assert(threw, msg);
+}
+
+function testImageResizeAndValidation() {
+	const W = 812, H = 720;
+	const pixels = new Uint8Array(W * H * 3);
+	for (let i = 0; i < pixels.length; i += 3) {
+		pixels[i] = (i / 3) & 255;
+		pixels[i + 1] = 100;
+		pixels[i + 2] = 200;
+	}
+	const img = { width: W, height: H, channels: 3, pixels };
+	const resized = llm.image.resize(img, 640, 567);
+	assert(resized.width === 640 && resized.height === 567 && resized.channels === 3, `unexpected resize dims ${resized.width}x${resized.height}x${resized.channels}`);
+	assert(resized.pixels.length === 640 * 567 * 3, `unexpected resize bytes ${resized.pixels.length}`);
+
+	assertThrows(() => llm.image.resize(img, 'exact', 640, 567), '4-arg resize should throw');
+	assertThrows(() => llm.image.resize(img, 0, 100), 'width=0 resize should throw');
+	assertThrows(() => llm.image.resize(img, -5, 100), 'width=-5 resize should throw');
+	assertThrows(() => llm.image.resize(img, NaN, 100), 'width=NaN resize should throw');
+	assertThrows(() => llm.image.resize(img, Infinity, 100), 'width=Infinity resize should throw');
+	assertThrows(() => llm.image.cropTo(img, 0, 100), 'cropTo width=0 should throw');
+	assertThrows(() => llm.image.fit16(img, 0), 'fit16 size=0 should throw');
+	llm.print('  ok image resize & dimension validation');
+}
+
+function testVideoFallback() {
+	const basePath = 'lib/three.c3l/lib/image.c3l/test/baseline_96x64.mp4';
+	const highPath = 'lib/three.c3l/lib/image.c3l/test/high_64x48.mp4';
+
+	const baseInfo = llm.video.info(basePath);
+	assert(baseInfo.width === 96 && baseInfo.height === 64 && baseInfo.frames === 12, `baseline info ${JSON.stringify(baseInfo)}`);
+	const bf0 = llm.video.frame(basePath, 0);
+	const bf1 = llm.video.frame(basePath, 1);
+	assert(bf0.width === 96 && bf0.height === 64 && bf0.channels === 3, 'baseline frame 0 dims');
+	assert(bf1.pixels.length === 96 * 64 * 3, 'baseline frame 1 bytes');
+
+	const highInfo = llm.video.info(highPath);
+	assert(highInfo.width === 64 && highInfo.height === 48 && highInfo.frames === 3, `high info ${JSON.stringify(highInfo)}`);
+	const hf0 = llm.video.frame(highPath, 0);
+	const hf1 = llm.video.frame(highPath, 1);
+	const hf2 = llm.video.frame(highPath, 2);
+	const hf2Repeat = llm.video.frame(highPath, 2);
+	const hf0Seek = llm.video.frame(highPath, 0);
+	assert(hf0.width === 64 && hf0.height === 48 && hf0.channels === 3, 'high frame 0 dims');
+	assert(hf1.pixels.length === 64 * 48 * 3 && hf2.pixels.length === 64 * 48 * 3, 'high frame bytes');
+	for (let i = 0; i < hf2.pixels.length; i++) {
+		assert(hf2.pixels[i] === hf2Repeat.pixels[i], `high cached frame mismatch at ${i}`);
+		assert(hf0.pixels[i] === hf0Seek.pixels[i], `high seek frame mismatch at ${i}`);
+	}
+	llm.print('  ok video native & ffmpeg fallback');
+}
+
 llm.print('=== gvhmr_unit ===');
+testImageResizeAndValidation();
+testVideoFallback();
 testConvTranspose2d();
 testMaxPool2d();
 testMathAndPostproc();

@@ -29,7 +29,6 @@ import fastjs::js;
 import fastjs::js::opt;
 import image;
 import image::png;
-import image::mp4;
 import libc;
 import std::io;
 import std::io::file;
@@ -40,6 +39,7 @@ import std::core::mem;
 import std::collections::list;
 import std::time;
 import std::time::clock;
+import std::math;
 import std::math::random;
 import std::encoding::base64;
 
@@ -74,8 +74,7 @@ random::Sfc64Random seed_rng;
 bool seed_rng_ready;
 
 // The video `videoFrame` last read, kept open so frames in order decode on.
-mp4::Video video;
-String video_path;
+VideoSession video = { .last_frame = -1 };
 
 <*
  Where `print` lines go instead of stdout, when set: a program running a
@@ -173,24 +172,7 @@ fn void shutdown()
 		if (slot.live) slot.tok.free();
 	}
 	tokenizers.free();
-	close_video();
-}
-
-fn void close_video() @local
-{
-	if (video_path.len == 0) return;
 	video.close();
-	alloc::free(mem, video_path.ptr);
-	video_path = "";
-}
-
-fn mp4::Video*? open_video(String path) @local
-{
-	if (video_path == path) return &video;
-	close_video();
-	video = mp4::open(path)!;
-	video_path = path.copy(mem);
-	return &video;
 }
 
 fn void close_model(ModelSlot* slot) @local
@@ -254,6 +236,15 @@ struct ImageArg
 	image::Image img;
 }
 
+fn uint? parse_dim(js::Engine* js, double v, String what) @local
+{
+	if (!math::is_finite(v) || v < 1.0 || v > (double)MAX_IMAGE_DIM)
+	{
+		return js.fail("%s must be a finite number in 1..%d", what, MAX_IMAGE_DIM)~;
+	}
+	return (uint)v;
+}
+
 <*
  @return? js::THREW
 *>
@@ -262,9 +253,14 @@ fn void? ImageArg.from_js(&self, js::Call* c, int at)
 	js::Engine* js = c.js;
 	js::Value value = c.get(at);
 	if (!value.is_object()) return c.fail("%s wants { width, height, channels, pixels }", c.which(at))~;
-	uint width = (uint)js.get_number(value, "width")!;
-	uint height = (uint)js.get_number(value, "height")!;
-	uint channels = (uint)js.get_number(value, "channels")!;
+	uint width = parse_dim(js, js.get_number(value, "width")!, "image width")!;
+	uint height = parse_dim(js, js.get_number(value, "height")!, "image height")!;
+	double channels_number = js.get_number(value, "channels")!;
+	if (!math::is_finite(channels_number) || channels_number < 1.0 || channels_number > 4.0)
+	{
+		return c.fail("%s wants { width, height, channels, pixels } with 1 to 4 channels", c.which(at))~;
+	}
+	uint channels = (uint)channels_number;
 	char[] pixels = js::bytes(js.get(value, "pixels")!);
 	image::PixelFormat format;
 	switch (channels)
@@ -275,7 +271,7 @@ fn void? ImageArg.from_js(&self, js::Call* c, int at)
 		case 4: format = RGBA;
 		default: return c.fail("%s wants { width, height, channels, pixels } with 1 to 4 channels", c.which(at))~;
 	}
-	if (width == 0 || height == 0 || pixels.len < (usz)width * height * channels)
+	if ((usz)width > usz::max / (usz)height || (usz)width * height > usz::max / channels || pixels.len < (usz)width * height * channels)
 	{
 		return c.fail("%s wants { width, height, channels, pixels } with width * height * channels pixel bytes", c.which(at))~;
 	}
@@ -992,21 +988,19 @@ struct VideoInfo
 	double fps;
 }
 
-// { width, height, frames, fps } of an .mp4/.mov's video.
+// { width, height, frames, fps } of a video file.
 fn VideoInfo? js_video_info(js::Engine* js, String path)
 {
-	mp4::Video*? v = open_video(path);
-	if (catch err = v) return js.fail("could not read %s: %s", path, err)~;
-	return { v.width, v.height, (double)v.frames, v.fps };
+	if (catch err = video.open(path)) return js.fail("could not read %s: %s", path, err)~;
+	return { video.width, video.height, (double)video.frames, video.fps };
 }
 
 // Frame k of a video as an image; frames asked in order decode one each.
 fn js::Value? js_video_frame(js::Engine* js, String path, int k)
 {
-	mp4::Video*? v = open_video(path);
-	if (catch err = v) return js.fail("could not read %s: %s", path, err)~;
+	if (catch err = video.open(path)) return js.fail("could not read %s: %s", path, err)~;
 	if (k < 0) return js.fail("%s has no frame %d", path, k)~;
-	image::Image? img = v.frame((usz)k);
+	image::Image? img = video.frame((usz)k);
 	if (catch err = img) return js.fail("could not read frame %d of %s: %s", k, path, err)~;
 	defer drop_image(&img);
 	return image_value(js, &img);
@@ -1042,14 +1036,20 @@ fn js::Value? js_image_encode_png(js::Engine* js, ImageArg arg)
 fn js::Value? js_image_resize(js::Engine* js, ImageArg arg, String mode, double a_number, double b_number)
 {
 	image::Image* img = &arg.img;
-	uint a = (uint)a_number;
-	uint b = (uint)b_number;
+	uint a = parse_dim(js, a_number, "imageResize width")!;
 	image::Image? resized;
-	switch (mode)
+	if (mode == "fit16")
 	{
-		case "fit16": resized = llm::resize_aspect_fit_round16(img, a);
-		case "exact": resized = img.resize(a, b);
-		default: resized = llm::resize_center_crop(img, a, b);
+		resized = llm::resize_aspect_fit_round16(img, a);
+	}
+	else
+	{
+		uint b = parse_dim(js, b_number, "imageResize height")!;
+		switch (mode)
+		{
+			case "exact": resized = img.resize(a, b);
+			default: resized = llm::resize_center_crop(img, a, b);
+		}
 	}
 	if (catch err = resized) return js.fail("could not resize (%s)", err)~;
 	defer drop_image(&resized);
@@ -1097,10 +1097,14 @@ fn js::Value? js_image_to_tensor(js::Engine* js, ImageArg arg, String range)
 *>
 fn js::Value? js_tensor_to_image(js::Engine* js, char[] bytes, double width_number, double height_number, double channels_number)
 {
-	uint width = (uint)width_number;
-	uint height = (uint)height_number;
+	uint width = parse_dim(js, width_number, "tensorToImage width")!;
+	uint height = parse_dim(js, height_number, "tensorToImage height")!;
+	if (!math::is_finite(channels_number) || channels_number < 1.0 || channels_number > 4.0)
+	{
+		return js.fail("tensorToImage: channels must be a finite number in 1..4")~;
+	}
 	uint channels = (uint)channels_number;
-	if (bytes.len < (usz)width * height * channels * 4)
+	if ((usz)width > usz::max / (usz)height || (usz)width * height > usz::max / channels || bytes.len / 4 < (usz)width * height * channels)
 	{
 		return js.fail("tensorToImage: the floats are fewer than width * height * channels")~;
 	}
