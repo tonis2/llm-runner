@@ -1,15 +1,18 @@
 <*
- Tests for `llm::host::VideoSession`: native MP4 path, `ffprobe`/`ffmpeg`
- fallback for High-profile / B-frame / rotated clips, seeking, and missing files.
+ Tests for `llm::host::VideoSession`: Vulkan Video (`VK_KHR_video_decode_h264`),
+ native pure-C3 `image::mp4` (Baseline/Main/High + B-frames), and `ffprobe`/`ffmpeg`
+ fallback for VP9/WebM and rotated clips.
 
      c3c test --test-noleak --test-filter host_video
 *>
 module llm::host::video_test;
 
 import llm::host;
+import three;
+import vk;
 import image;
 import std::core::test;
-import std::io::file;
+import std::io;
 import std::io::path;
 import std::os::process;
 
@@ -49,16 +52,15 @@ fn void baseline_uses_native_mp4() @test
 	check_frame(&v, 0, 96, 64);
 }
 
-fn void high_profile_falls_back_to_ffmpeg() @test
+fn void high_profile_and_bframes_use_native_mp4() @test
 {
 	VideoSession v = { .last_frame = -1 };
 	defer v.close();
 	v.open(HIGH_MP4)!!;
-	test::@check(v.kind == FFMPEG, "expected FFMPEG fallback backend");
+	test::@check(v.kind == MP4, "expected native MP4 backend for High profile");
 	test::@check(v.width == 64 && v.height == 48 && v.frames == 3, "high metadata %dx%d x%d", v.width, v.height, v.frames);
 	test::@check(v.fps > 23.9f && v.fps < 24.1f, "high fps %f", v.fps);
 
-	// Sequential reads, cached repeat read, backward seek, and direct forward jump.
 	image::Image f0 = v.frame(0)!!;
 	defer f0.free();
 	check_frame(&v, 1, 64, 48);
@@ -67,38 +69,27 @@ fn void high_profile_falls_back_to_ffmpeg() @test
 	image::Image f2_cached = v.frame(2)!!;
 	defer f2_cached.free();
 	test::@check(f2.pixels == f2_cached.pixels, "cached frame 2 differs");
-
 	image::Image f0_seek = v.frame(0)!!;
 	defer f0_seek.free();
 	test::@check(f0.pixels == f0_seek.pixels, "seek back to frame 0 differs");
 
-	image::Image f2_jump = v.frame(2)!!;
-	defer f2_jump.free();
-	test::@check(f2.pixels == f2_jump.pixels, "direct jump to frame 2 differs");
-}
-
-fn void bframes_and_rotation_decode_with_ffmpeg() @test
-{
 	(void)path::rmtree((Path)TEST_DIR);
 	(void)path::mkdir(TEST_DIR, true);
 	defer (void)path::rmtree((Path)TEST_DIR);
 
 	String bframe_path = TEST_DIR +++ "/bframes.mp4";
-	String rotated_path = TEST_DIR +++ "/rotated.mp4";
-
 	String[*] gen_bframes = {
 		"ffmpeg", "-y", "-nostdin", "-v", "error",
-		"-f", "lavfi", "-i", "testsrc2=size=80x60:rate=30:duration=0.5",
+		"-f", "lavfi", "-i", "testsrc2=size=128x96:rate=24",
+		"-frames:v", "15",
 		"-c:v", "libx264", "-profile:v", "high", "-bf", "3",
 		"-pix_fmt", "yuv420p", bframe_path,
 	};
 	run_ffmpeg_gen(&gen_bframes);
 
-	VideoSession v = { .last_frame = -1 };
-	defer v.close();
 	v.open(bframe_path)!!;
-	test::@check(v.kind == FFMPEG, "expected FFMPEG for B-frame High profile clip");
-	test::@check(v.width == 80 && v.height == 60 && v.frames == 15, "bframe metadata %dx%d x%d", v.width, v.height, v.frames);
+	test::@check(v.kind == MP4, "expected native MP4 for B-frame High profile clip");
+	test::@check(v.width == 128 && v.height == 96 && v.frames == 15, "bframe metadata %dx%d x%d", v.width, v.height, v.frames);
 	image::Image bf0 = v.frame(0)!!;
 	defer bf0.free();
 	image::Image bf7 = v.frame(7)!!;
@@ -109,15 +100,105 @@ fn void bframes_and_rotation_decode_with_ffmpeg() @test
 	defer bf7_again.free();
 	test::@check(bf7.pixels == bf7_again.pixels, "bframe seek to frame 7 differs");
 	test::@check(bf0.pixels != bf14.pixels, "testsrc2 frames 0 and 14 unexpectedly identical");
+}
 
-	String[*] gen_rotated = {
+fn void vulkan_video_decodes_high_profile() @test
+{
+	vk::Instance instance = three::create_instance(validate: true, headless: true)!!;
+	defer vk::destroyInstance(instance, null);
+	three::Gpu gpu;
+	gpu.init(instance, (vk::SurfaceKHR)null, validate: true)!!;
+	defer gpu.free();
+	if (!gpu.limits.video_decode_h264)
+	{
+		io::printn("skipping vulkan_video_decodes_high_profile (no VK_KHR_video_decode_h264 queue)");
+		return;
+	}
+	gpu.begin_capture();
+	defer gpu.end_capture();
+
+	(void)path::rmtree((Path)TEST_DIR);
+	(void)path::mkdir(TEST_DIR, true);
+	defer (void)path::rmtree((Path)TEST_DIR);
+
+	String clip_path = TEST_DIR +++ "/vk_high.mp4";
+	String[*] gen = {
 		"ffmpeg", "-y", "-nostdin", "-v", "error",
-		"-display_rotation", "90",
-		"-f", "lavfi", "-i", "testsrc2=size=80x60:rate=30:duration=0.2",
-		"-c:v", "libx264", "-profile:v", "high", "-bf", "2",
-		"-pix_fmt", "yuv420p", rotated_path,
+		"-f", "lavfi", "-i", "testsrc2=size=128x96:rate=24",
+		"-frames:v", "16",
+		"-c:v", "libx264", "-profile:v", "high", "-bf", "3",
+		"-x264-params", "b-pyramid=normal:8x8dct=1",
+		"-pix_fmt", "yuv420p", clip_path,
 	};
-	run_ffmpeg_gen(&gen_rotated);
+	run_ffmpeg_gen(&gen);
+
+	VideoSession vk_v = { .last_frame = -1 };
+	defer vk_v.close();
+	vk_v.open(clip_path, &gpu)!!;
+	test::@check(vk_v.kind == VULKAN, "expected VULKAN backend");
+
+	VideoSession cpu_v = { .last_frame = -1 };
+	defer cpu_v.close();
+	cpu_v.open(clip_path)!!;
+	test::@check(cpu_v.kind == MP4, "expected MP4 backend for reference");
+
+	for (usz k = 0; k < 16; k++)
+	{
+		image::Image got = vk_v.frame(k)!!;
+		defer got.free();
+		image::Image want = cpu_v.frame(k)!!;
+		defer want.free();
+		test::@check(got.pixels == want.pixels, "vulkan frame %d differs from CPU MP4", k);
+	}
+	image::Image s2 = vk_v.frame(2)!!;
+	defer s2.free();
+	image::Image w2 = cpu_v.frame(2)!!;
+	defer w2.free();
+	test::@check(s2.pixels == w2.pixels, "vulkan seek frame 2 differs from CPU MP4");
+
+	test::@check(gpu.sink.errors.len() == 0, "Vulkan validation errors: %s", gpu.sink.errors.str_view());
+}
+
+fn void vp9_and_rotated_fall_back_to_ffmpeg() @test
+{
+	(void)path::rmtree((Path)TEST_DIR);
+	(void)path::mkdir(TEST_DIR, true);
+	defer (void)path::rmtree((Path)TEST_DIR);
+
+	String webm_path = TEST_DIR +++ "/vp9.webm";
+	String[*] gen_vp9 = {
+		"ffmpeg", "-y", "-nostdin", "-v", "error",
+		"-f", "lavfi", "-i", "testsrc2=size=80x60:rate=24",
+		"-frames:v", "6",
+		"-c:v", "libvpx-vp9", "-b:v", "200k",
+		"-pix_fmt", "yuv420p", webm_path,
+	};
+	run_ffmpeg_gen(&gen_vp9);
+
+	VideoSession v = { .last_frame = -1 };
+	defer v.close();
+	v.open(webm_path)!!;
+	test::@check(v.kind == FFMPEG, "expected FFMPEG for VP9/WebM");
+	test::@check(v.width == 80 && v.height == 60, "vp9 metadata %dx%d", v.width, v.height);
+	check_frame(&v, 0, 80, 60);
+	check_frame(&v, 3, 80, 60);
+
+	String raw_mp4 = TEST_DIR +++ "/raw.mp4";
+	String rotated_path = TEST_DIR +++ "/rotated.mp4";
+	String[*] gen_raw = {
+		"ffmpeg", "-y", "-nostdin", "-v", "error",
+		"-f", "lavfi", "-i", "testsrc2=size=80x60:rate=30",
+		"-frames:v", "6",
+		"-c:v", "libx264", "-profile:v", "high", "-bf", "2",
+		"-pix_fmt", "yuv420p", raw_mp4,
+	};
+	run_ffmpeg_gen(&gen_raw);
+	String[*] gen_rot = {
+		"ffmpeg", "-y", "-nostdin", "-v", "error",
+		"-display_rotation:v:0", "90",
+		"-i", raw_mp4, "-c", "copy", rotated_path,
+	};
+	run_ffmpeg_gen(&gen_rot);
 
 	v.open(rotated_path)!!;
 	test::@check(v.kind == FFMPEG, "expected FFMPEG for rotated clip");

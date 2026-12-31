@@ -1,10 +1,12 @@
 <*
- Video reading for `llm::host`: tries `image::mp4` first (zero dependencies,
- Constrained Baseline H.264) and falls back to `ffprobe` + streaming `ffmpeg`
- for unsupported codecs, profiles, B-frames, containers, or rotated clips.
+ Video reading for `llm::host`: tries Vulkan Video (`VK_KHR_video_decode_h264`)
+ when a capable GPU is present, then pure-C3 `image::mp4` (Baseline/Main/High
+ progressive 4:2:0 8-bit H.264), and falls back to `ffprobe` + streaming
+ `ffmpeg` for other codecs, containers, or rotated clips.
 *>
 module llm::host;
 
+import three;
 import image;
 import image::mp4;
 import std::io::file;
@@ -20,6 +22,7 @@ excuse VIDEO_NOT_FOUND, VIDEO_FFMPEG_MISSING, VIDEO_PROBE_FAILED, VIDEO_DECODE_F
 enum VideoKind
 {
 	NONE,
+	VULKAN,
 	MP4,
 	FFMPEG,
 }
@@ -37,6 +40,7 @@ struct VideoSession
 	usz frames;
 	float fps;
 
+	three::VideoDecoder vk_dec;
 	mp4::Video mp4;
 
 	process::Process proc;
@@ -232,6 +236,7 @@ fn void VideoSession.stop_ffmpeg(&self)
 fn void VideoSession.close(&self)
 {
 	self.stop_ffmpeg();
+	if (self.kind == VULKAN) self.vk_dec.close();
 	if (self.kind == MP4) self.mp4.close();
 	if (self.frame_buf.len > 0) mem::free(self.frame_buf);
 	if (self.path.len > 0) alloc::free(mem, self.path.ptr);
@@ -239,30 +244,53 @@ fn void VideoSession.close(&self)
 }
 
 <*
- Open `path`, reusing the current session when the same path is already open.
+ Open `path`, reusing the current session when the same path (and GPU for Vulkan)
+ is already open.
 
  @param [&inout] self : "Video session to populate"
  @param [in] path : "Filesystem path to the video file"
+ @param gpu : "Optional GPU with `VK_KHR_video_decode_h264` support"
 
  @return? VIDEO_NOT_FOUND, VIDEO_FFMPEG_MISSING, VIDEO_PROBE_FAILED
 *>
-fn void? VideoSession.open(&self, String path)
+fn void? VideoSession.open(&self, String path, three::Gpu* gpu = null)
 {
-	if (self.kind != NONE && self.path == path) return;
+	if (self.kind != NONE && self.path == path && (self.kind != VULKAN || self.vk_dec.gpu == gpu)) return;
 	self.close();
 	if (!file::exists(path)) return VIDEO_NOT_FOUND~;
 
+	if (gpu != null && gpu.limits.video_decode_h264)
+	{
+		three::VideoDecoder dec;
+		if (try dec.open(gpu, path))
+		{
+			self.kind = VULKAN;
+			self.path = path.copy(mem);
+			self.width = dec.width;
+			self.height = dec.height;
+			self.frames = dec.frames;
+			self.fps = dec.fps;
+			self.vk_dec = dec;
+			self.last_frame = -1;
+			return;
+		}
+	}
+
 	if (try native = mp4::open(path))
 	{
-		self.kind = MP4;
-		self.path = path.copy(mem);
-		self.width = native.width;
-		self.height = native.height;
-		self.frames = native.frames;
-		self.fps = native.fps;
-		self.mp4 = native;
-		self.last_frame = -1;
-		return;
+		if (native.rotation == 0)
+		{
+			self.kind = MP4;
+			self.path = path.copy(mem);
+			self.width = native.width;
+			self.height = native.height;
+			self.frames = native.frames;
+			self.fps = native.fps;
+			self.mp4 = native;
+			self.last_frame = -1;
+			return;
+		}
+		native.close();
 	}
 
 	ProbeResult info = probe_ffmpeg(path)!;
@@ -347,11 +375,12 @@ fn void? VideoSession.spawn_ffmpeg(&self, usz start_frame) => @pool()
  @require self.kind != NONE : "Video session is not open"
 
  @return "RGB8 image owned by the caller; release with `image.free()`"
- @return? mp4::NO_FRAME, VIDEO_FFMPEG_MISSING, VIDEO_DECODE_FAILED, mp4::Video.frame!
+ @return? mp4::NO_FRAME, VIDEO_FFMPEG_MISSING, VIDEO_DECODE_FAILED, mp4::Video.frame!, three::VideoDecoder.frame!
 *>
 fn image::Image? VideoSession.frame(&self, usz k)
 {
 	if (k >= self.frames) return mp4::NO_FRAME~;
+	if (self.kind == VULKAN) return self.vk_dec.frame(k);
 	if (self.kind == MP4) return self.mp4.frame(k);
 
 	usz frame_bytes = (usz)self.width * (usz)self.height * 3;

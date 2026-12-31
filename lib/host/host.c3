@@ -989,16 +989,20 @@ struct VideoInfo
 }
 
 // { width, height, frames, fps } of a video file.
-fn VideoInfo? js_video_info(js::Engine* js, String path)
+fn VideoInfo? js_video_info(three::JsRuntime* runtime, String path)
 {
-	if (catch err = video.open(path)) return js.fail("could not read %s: %s", path, err)~;
+	js::Engine* js = runtime.js;
+	three::Gpu* gpu = runtime.renderer != null ? &runtime.renderer.gpu : null;
+	if (catch err = video.open(path, gpu)) return js.fail("could not read %s: %s", path, err)~;
 	return { video.width, video.height, (double)video.frames, video.fps };
 }
 
 // Frame k of a video as an image; frames asked in order decode one each.
-fn js::Value? js_video_frame(js::Engine* js, String path, int k)
+fn js::Value? js_video_frame(three::JsRuntime* runtime, String path, int k)
 {
-	if (catch err = video.open(path)) return js.fail("could not read %s: %s", path, err)~;
+	js::Engine* js = runtime.js;
+	three::Gpu* gpu = runtime.renderer != null ? &runtime.renderer.gpu : null;
+	if (catch err = video.open(path, gpu)) return js.fail("could not read %s: %s", path, err)~;
 	if (k < 0) return js.fail("%s has no frame %d", path, k)~;
 	image::Image? img = video.frame((usz)k);
 	if (catch err = img) return js.fail("could not read frame %d of %s: %s", k, path, err)~;
