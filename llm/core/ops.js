@@ -369,6 +369,23 @@ export function convTranspose(conv, x, y, h, w) {
 	dispatch('conv_transpose', [conv.weight, bias, x, y], [groups(h * conv.k * w * conv.k, 256), conv.outC],
 		pc('uuuuuu', conv.inC, conv.outC, h, w, conv.k, conv.bias ? 1 : 0));
 }
+// General 2D transposed conv; `conv` weight is PyTorch's [in, out, k, k].
+export function convTranspose2d(conv, x, y, h, w, stride, pad = 0) {
+	const oh = (h - 1) * stride - 2 * pad + conv.k;
+	const ow = (w - 1) * stride - 2 * pad + conv.k;
+	const bias = conv.bias ?? conv.weight;
+	dispatch('conv_transpose_2d', [conv.weight, bias, x, y], [groups(oh * ow, 256), conv.outC],
+		pc('uuuuuuuu', conv.inC, conv.outC, h, w, conv.k, stride, pad, conv.bias ? 1 : 0));
+	return { h: oh, w: ow };
+}
+// General 2D max pooling over NCHW [channels, h, w].
+export function maxPool2d(x, y, channels, h, w, k, stride = 1, pad = 0) {
+	const oh = Math.floor((h + 2 * pad - k) / stride) + 1;
+	const ow = Math.floor((w + 2 * pad - k) / stride) + 1;
+	dispatch('max_pool2d', [x, y], [groups(oh * ow, 256), channels],
+		pc('uuuuuuuu', channels, h, w, k, stride, pad, oh, ow));
+	return { h: oh, w: ow };
+}
 
 // y = x @ W^T + b over many rows: the matmul, then the bias.
 export function linearBiasRows(w, b, x, y, out, inDim, seq) {

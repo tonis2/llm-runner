@@ -1,0 +1,48 @@
+// General 2D transposed convolution, NCHW: input [Cin, in_h, in_w], PyTorch
+// weight [Cin, Cout, k, k], optional bias [Cout], output [Cout, out_h, out_w].
+// out_h = (in_h - 1) * stride - 2 * pad + k, out_w = (in_w - 1) * stride - 2 * pad + k.
+// Dispatch (ceil(out_h * out_w / 256), Cout).
+float weight[];
+float bias[];
+float input_[];
+float output[];
+struct Push @pushconstant {
+    uint in_c; uint out_c; uint in_h; uint in_w;
+    uint k; uint stride; uint pad; uint has_bias;
+}
+Push pc;
+struct ComputeIn { uint3 gid @builtin(workgroup_id); uint3 lid @builtin(local_invocation_id); }
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint oc = input.gid.y;
+    uint out_h = (pc.in_h - 1u) * pc.stride - 2u * pc.pad + pc.k;
+    uint out_w = (pc.in_w - 1u) * pc.stride - 2u * pc.pad + pc.k;
+    uint s = input.gid.x * 256u + input.lid.x;
+    uint oh = s / out_w;
+    uint ow = s % out_w;
+    if (oc >= pc.out_c || oh >= out_h) return;
+    uint kk = pc.k * pc.k;
+    uint hw = pc.in_h * pc.in_w;
+    int ipad = int(pc.pad);
+    int istride = int(pc.stride);
+    float sum = 0.0;
+    for (uint ky = 0u; ky < pc.k; ky++) {
+        int nh = int(oh) + ipad - int(ky);
+        if (nh < 0 || (nh % istride) != 0) continue;
+        uint ih = uint(nh / istride);
+        if (ih >= pc.in_h) continue;
+        for (uint kx = 0u; kx < pc.k; kx++) {
+            int nw = int(ow) + ipad - int(kx);
+            if (nw < 0 || (nw % istride) != 0) continue;
+            uint iw = uint(nw / istride);
+            if (iw >= pc.in_w) continue;
+            uint i_pos = ih * pc.in_w + iw;
+            uint k_pos = ky * pc.k + kx;
+            for (uint ic = 0u; ic < pc.in_c; ic++) {
+                sum += input_[ic * hw + i_pos] * weight[(ic * pc.out_c + oc) * kk + k_pos];
+            }
+        }
+    }
+    if (pc.has_bias != 0u) sum += bias[oc];
+    output[oc * out_h * out_w + oh * out_w + ow] = sum;
+}

@@ -1,0 +1,35 @@
+// General 2D max pooling, NCHW: input [C, in_h, in_w], output [C, out_h, out_w].
+// Out-of-bounds padded pixels are ignored (equivalent to -inf padding).
+// Dispatch (ceil(out_h * out_w / 256), C).
+float input_[];
+float output[];
+struct Push @pushconstant {
+    uint channels; uint in_h; uint in_w;
+    uint k; uint stride; uint pad; uint out_h; uint out_w;
+}
+Push pc;
+struct ComputeIn { uint3 gid @builtin(workgroup_id); uint3 lid @builtin(local_invocation_id); }
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint c = input.gid.y;
+    uint s = input.gid.x * 256u + input.lid.x;
+    uint oh = s / pc.out_w;
+    uint ow = s % pc.out_w;
+    if (c >= pc.channels || oh >= pc.out_h) return;
+    int H = int(pc.in_h);
+    int W = int(pc.in_w);
+    int ipad = int(pc.pad);
+    uint base = c * pc.in_h * pc.in_w;
+    float m = -3.402823466e+38;
+    for (uint ky = 0u; ky < pc.k; ky++) {
+        int ih = int(oh * pc.stride + ky) - ipad;
+        if (ih < 0 || ih >= H) continue;
+        for (uint kx = 0u; kx < pc.k; kx++) {
+            int iw = int(ow * pc.stride + kx) - ipad;
+            if (iw < 0 || iw >= W) continue;
+            float v = input_[base + uint(ih) * pc.in_w + uint(iw)];
+            if (v > m) m = v;
+        }
+    }
+    output[c * pc.out_h * pc.out_w + oh * pc.out_w + ow] = m;
+}
