@@ -136,3 +136,16 @@ fn void linking_makes_the_plugins_folder() @test
 	test::@check(name == "mine" && pipeline::installed(ROOT, "mine"), "a root without plugins/ gets one for the link");
 	test::@check(path::is_link((Path)(ROOT +++ "/plugins/mine")), "and the entry is a link");
 }
+
+fn void linking_accepts_nodes_only_plugin() @test
+{
+	make_folders();
+	defer (void)path::rmtree((Path)"build/test_plugins");
+	make_plugin(AWAY +++ "/nodesonly", `{ "name": "nodesonly", "nodes": "nodes.js" }`, main: false);
+	(void)file::save(AWAY +++ "/nodesonly/nodes.js", "export {};\n");
+	String name = pipeline::link_plugin(ROOT, AWAY +++ "/nodesonly")!!;
+	test::@check(name == "nodesonly", "nodes-only plugin links cleanly");
+	test::@check(path::is_link((Path)(ROOT +++ "/plugins/nodesonly")), "entry is a symlink");
+	test::@check(@ok(pipeline::unlink_plugin(ROOT, "nodesonly")), "nodes-only plugin unlinks cleanly");
+	test::@check(file::exists(AWAY +++ "/nodesonly/nodes.js"), "target untouched");
+}

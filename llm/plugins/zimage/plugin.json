@@ -1,7 +1,17 @@
 {
 	"name": "zimage",
 	"version": "1.0",
+	"requires_core": 1,
 	"description": "Z-Image Turbo: text to image and img2img, CFG, LoRA.",
 	"nodes": "nodes.js",
-	"main": "main.js"
+	"main": "main.js",
+	"templates": [
+		{"file": "templates/zimage-t2i.json", "title": "Z-Image Turbo T2I", "description": "Fast 4-step text-to-image"}
+	],
+	"models": [
+		{"name": "z-image-turbo-Q8_0.gguf", "size": "~6.5 GB"},
+		{"name": "Qwen3-4B-Q8_0.gguf", "size": "~4.3 GB"},
+		{"name": "ae.safetensors", "size": "~335 MB"},
+		{"name": "taef1.safetensors", "size": "~2.5 MB", "optional": true}
+	]
 }

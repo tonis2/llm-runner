@@ -1,0 +1,23 @@
+// Deinterleave [seq, heads, 3, hd] (ViT3DDecoder to_qkv output) into contiguous
+// q, k, v [seq, heads, hd].
+// Dispatch: ceil(seq * heads * hd / 256).
+float qkv[];
+float q[];
+float k[];
+float v[];
+struct Push @pushconstant { uint seq; uint heads; uint hd; }
+Push pc;
+struct ComputeIn { uint3 id @builtin(global_invocation_id); }
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint total = pc.seq * pc.heads * pc.hd;
+    uint i = input.id.x;
+    if (i >= total) return;
+    uint d = i % pc.hd;
+    uint sh = i / pc.hd;
+    uint src = sh * 3u * pc.hd + d;
+    q[i] = qkv[src];
+    k[i] = qkv[src + pc.hd];
+    v[i] = qkv[src + 2u * pc.hd];
+}

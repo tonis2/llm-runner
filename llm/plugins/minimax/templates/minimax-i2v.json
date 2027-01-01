@@ -1,0 +1,16 @@
+{
+	"nodes": [
+		{"id": "setup_note", "type": "core.note", "params": {"title": "Setup — MiniMax H3 Image-to-Video (FL2V)", "text": "Download the MiniMax H3 weights and pick each file on the loaders:\n\n• te: qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors\n• te.tokenizer_dir: qwen25_tokenizer/ (or place beside text encoder)\n• vvae: minimax_h3_video_vae_int8_convrot.safetensors\n• avae: minimax_h3_audio_vae_fp32.safetensors\n• dit: minimax_h3_fl2va_pruned_int8_convrot.safetensors\n• lora (8-step Turbo): minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors\n• first: pick your starting frame image (PNG/JPG)\n\nTip: You can also wire a last_frame image into cond.last_frame for first+last keyframe interpolation."}},
+		{"id": "te", "type": "minimax.text_encoder", "params": {"path": "", "tokenizer_dir": ""}},
+		{"id": "vvae", "type": "minimax.video_vae", "params": {"path": ""}},
+		{"id": "avae", "type": "minimax.audio_vae", "params": {"path": ""}},
+		{"id": "first", "type": "core.load_image", "params": {"path": ""}},
+		{"id": "lora", "type": "core.lora", "params": {"path": "", "strength": 1.0}},
+		{"id": "dit", "type": "minimax.load", "params": {"path": "", "lora": {"from": "lora.lora"}}},
+		{"id": "cond", "type": "minimax.condition", "params": {"encoder": {"from": "te.encoder"}, "vae": {"from": "vvae.vae"}, "first_frame": {"from": "first.image"}, "prompt": "The scene comes alive with gentle camera motion and soft wind. Audio: natural outdoor ambience.", "width": 768, "height": 512, "length": 73, "mode": "fl2v"}},
+		{"id": "sample", "type": "minimax.sample", "params": {"positive": {"from": "cond.cond"}, "model": {"from": "dit.model"}, "steps": 8, "seed": 42, "shift_video": 12.0, "shift_audio": 3.0, "sampler": "res_multistep"}},
+		{"id": "dec_v", "type": "minimax.decode_video", "params": {"vae": {"from": "vvae.vae"}, "latent": {"from": "sample.video_latent"}}},
+		{"id": "dec_a", "type": "minimax.decode_audio", "params": {"vae": {"from": "avae.vae"}, "latent": {"from": "sample.audio_latent"}}},
+		{"id": "save", "type": "minimax.save_video", "params": {"video": {"from": "dec_v.video"}, "audio": {"from": "dec_a.audio"}, "path": "output/minimax-i2v-#.mp4", "save_to": "both"}}
+	]
+}

@@ -263,15 +263,134 @@ fn void fail_result(HttpResult* res, Allocator a, String msg) @local
 	res.ok = false;
 }
 
+fn String resolve_redirect_url(Allocator a, String current_url, String location) @local
+{
+	String loc = http_trim(location);
+	if (loc.contains("://")) return loc.copy(a);
+	url::Url? cur = url::parse(tmem, current_url);
+	if (catch cur) return loc.copy(a);
+	String scheme = cur.scheme.len > 0 ? cur.scheme : "https";
+	bool is_https = scheme == "https";
+	int default_port = is_https ? 443 : 80;
+	int port = cur.port > 0 ? cur.port : default_port;
+	bool ipv6 = cur.host.contains(":") && !cur.host.starts_with("[");
+	DString origin;
+	origin.tinit(128);
+	origin.appendf("%s://", scheme);
+	if (ipv6) { origin.appendf("[%s]", cur.host); }
+	else { origin.append(cur.host); }
+	if (port != default_port) origin.appendf(":%d", port);
+
+	if (loc.starts_with("//")) return string::format(a, "%s:%s", scheme, loc);
+	if (loc.starts_with("/")) return string::format(a, "%s%s", origin.str_view(), loc);
+	String base_path = cur.path.len > 0 ? cur.path : "/";
+	sz cut = base_path.len;
+	while (cut > 0 && base_path[cut - 1] != '/') cut--;
+	return string::format(a, "%s%s%s", origin.str_view(), base_path[:cut], loc);
+}
+
+fn bool same_origin(String a_url, String b_url) @local
+{
+	url::Url? a = url::parse(tmem, a_url);
+	url::Url? b = url::parse(tmem, b_url);
+	if (catch a) return false;
+	if (catch b) return false;
+	String sa = a.scheme.len > 0 ? a.scheme : "https";
+	String sb = b.scheme.len > 0 ? b.scheme : "https";
+	if (!http_header_eq(sa, sb)) return false;
+	if (a.host.len != b.host.len) return false;
+	foreach (i, c : a.host)
+	{
+		char lc = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+		char rc = (b.host[i] >= 'A' && b.host[i] <= 'Z') ? (char)(b.host[i] + 32) : b.host[i];
+		if (lc != rc) return false;
+	}
+	int def_p = sa == "https" ? 443 : 80;
+	int pa = a.port > 0 ? a.port : def_p;
+	int pb = b.port > 0 ? b.port : def_p;
+	return pa == pb;
+}
+
 fn void execute_http_job(HttpJob* job, HttpResult* res, Allocator a) @local => @pool()
 {
 	long timeout_ms = job.timeout_ms > 0 ? job.timeout_ms : 60_000;
 	Clock started = clock::now();
+	String cur_url = job.url.tcopy();
+	String cur_method = job.method.tcopy();
+	bool send_body = job.body.len > 0;
+	bool strip_auth = false;
 
-	url::Url? parsed = url::parse(tmem, job.url);
+	for (int hop = 0; hop <= 5; hop++)
+	{
+		execute_http_once(job, cur_url, cur_method, send_body, strip_auth, res, a, timeout_ms, started);
+		if (!res.ok) return;
+		bool is_redirect = res.status == 301 || res.status == 302 || res.status == 303 || res.status == 307 || res.status == 308;
+		if (!is_redirect || job.pin_sha256.len > 0) return;
+
+		String location = "";
+		foreach (h : res.headers)
+		{
+			if (http_header_eq(h.name, "location"))
+			{
+				location = h.value.tcopy();
+				break;
+			}
+		}
+		if (location.len == 0) return;
+		if (hop == 5)
+		{
+			fail_result(res, a, "too many HTTP redirects");
+			return;
+		}
+		String next_url = resolve_redirect_url(tmem, cur_url, location);
+		if (!same_origin(cur_url, next_url)) strip_auth = true;
+		if (res.status == 303 || ((res.status == 301 || res.status == 302) && cur_method == "POST"))
+		{
+			cur_method = "GET";
+			send_body = false;
+		}
+		// Reset intermediate response before issuing the next hop.
+		foreach (&h : res.headers) h.free_with(a);
+		res.headers.clear();
+		if (res.body.len > 0)
+		{
+			alloc::free(a, res.body.ptr);
+			res.body = {};
+		}
+		if (res.peer_sha256.len > 0)
+		{
+			alloc::free(a, res.peer_sha256.ptr);
+			res.peer_sha256 = "";
+		}
+		res.status = 0;
+		res.ok = false;
+		cur_url = next_url;
+	}
+}
+
+<*
+ Run a single HTTP/HTTPS GET synchronously for tests and internal callers.
+
+ @param [&inout] a : "Allocator for response buffers"
+ @param [in] url_str : "HTTP or HTTPS URL"
+ @param [inout] res : "Populated response; caller frees via res.free_with(a)"
+*>
+fn void http_fetch_sync(Allocator a, String url_str, HttpResult* res)
+{
+	HttpJob job = {
+		.method = "GET",
+		.url = url_str,
+		.timeout_ms = 10_000,
+	};
+	execute_http_job(&job, res, a);
+}
+
+fn void execute_http_once(HttpJob* job, String url_str, String method, bool send_body, bool strip_auth, HttpResult* res, Allocator a, long timeout_ms, Clock started) @local => @pool()
+{
+	url::Url? parsed = url::parse(tmem, url_str);
 	if (catch err = parsed)
 	{
-		fail_result(res, a, string::tformat("invalid URL '%s': %s", job.url, err));
+		fail_result(res, a, string::tformat("invalid URL '%s': %s", url_str, err));
 		return;
 	}
 	String scheme = parsed.scheme.len > 0 ? parsed.scheme : "https";
@@ -283,7 +402,7 @@ fn void execute_http_job(HttpJob* job, HttpResult* res, Allocator a) @local => @
 	}
 	if (parsed.host.len == 0)
 	{
-		fail_result(res, a, string::tformat("URL '%s' has no host", job.url));
+		fail_result(res, a, string::tformat("URL '%s' has no host", url_str));
 		return;
 	}
 	int port = parsed.port > 0 ? parsed.port : (is_https ? 443 : 80);
@@ -395,11 +514,11 @@ fn void execute_http_job(HttpJob* job, HttpResult* res, Allocator a) @local => @
 	String target_path = parsed.path.len > 0 ? parsed.path : "/";
 	if (parsed.query.len > 0)
 	{
-		req_head.appendf("%s %s?%s HTTP/1.1\r\n", job.method, target_path, parsed.query);
+		req_head.appendf("%s %s?%s HTTP/1.1\r\n", method, target_path, parsed.query);
 	}
 	else
 	{
-		req_head.appendf("%s %s HTTP/1.1\r\n", job.method, target_path);
+		req_head.appendf("%s %s HTTP/1.1\r\n", method, target_path);
 	}
 
 	bool has_host = false;
@@ -407,6 +526,7 @@ fn void execute_http_job(HttpJob* job, HttpResult* res, Allocator a) @local => @
 	bool has_conn = false;
 	foreach (h : job.headers)
 	{
+		if (strip_auth && http_header_eq(h.name, "authorization")) continue;
 		if (http_header_eq(h.name, "host")) has_host = true;
 		if (http_header_eq(h.name, "content-length")) has_cl = true;
 		if (http_header_eq(h.name, "connection")) has_conn = true;
@@ -428,11 +548,13 @@ fn void execute_http_job(HttpJob* job, HttpResult* res, Allocator a) @local => @
 	}
 	foreach (h : job.headers)
 	{
+		if (strip_auth && http_header_eq(h.name, "authorization")) continue;
 		req_head.appendf("%s: %s\r\n", h.name, h.value);
 	}
-	if (!has_cl && (job.body.len > 0 || job.method == "POST" || job.method == "PUT" || job.method == "PATCH"))
+	usz body_len = send_body ? job.body.len : 0;
+	if (!has_cl && (body_len > 0 || method == "POST" || method == "PUT" || method == "PATCH"))
 	{
-		req_head.appendf("Content-Length: %d\r\n", job.body.len);
+		req_head.appendf("Content-Length: %d\r\n", body_len);
 	}
 	if (!has_conn) req_head.append("Connection: close\r\n");
 	req_head.append("\r\n");
@@ -448,7 +570,7 @@ fn void execute_http_job(HttpJob* job, HttpResult* res, Allocator a) @local => @
 		fail_result(res, a, "failed to send HTTP request");
 		return;
 	}
-	if (job.body.len > 0)
+	if (body_len > 0)
 	{
 		w_remain = timeout_ms - started.to_now().to_ms();
 		if (w_remain <= 0)
@@ -540,7 +662,7 @@ fn void execute_http_job(HttpJob* job, HttpResult* res, Allocator a) @local => @
 		}
 	}
 
-	if (job.method == "HEAD" || res.status == 204 || res.status == 304)
+	if (method == "HEAD" || res.status == 204 || res.status == 304)
 	{
 		res.ok = true;
 		return;

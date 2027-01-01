@@ -1,0 +1,47 @@
+// General 1D convolution over [C, L] (channels-first), PyTorch weight [C_out, C_in/groups, K].
+// Supports stride, dilation, asymmetric pad_left/pad_right, pad_mode (0=zero, 1=replicate),
+// groups (1..in_c), and optional bias.
+// Dispatch: (ceil(out_l / 256), out_c).
+float weight[];
+float bias[];
+float input_[];
+float output[];
+struct Push @pushconstant {
+    uint in_c; uint out_c; uint in_l; uint out_l;
+    uint k; uint stride; uint dilation; uint pad_left;
+    uint pad_mode; uint groups; uint has_bias;
+}
+Push pc;
+struct ComputeIn { uint3 gid @builtin(workgroup_id); uint3 lid @builtin(local_invocation_id); }
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint oc = input.gid.y;
+    uint ol = input.gid.x * 256u + input.lid.x;
+    if (oc >= pc.out_c || ol >= pc.out_l) return;
+
+    uint gin = pc.in_c / pc.groups;
+    uint gout = pc.out_c / pc.groups;
+    uint ic0 = (oc / gout) * gin;
+    int base_i = int(ol * pc.stride) - int(pc.pad_left);
+    int L = int(pc.in_l);
+    float sum = 0.0;
+
+    for (uint icl = 0u; icl < gin; icl++) {
+        uint ic = ic0 + icl;
+        uint i_off = ic * pc.in_l;
+        uint w_off = (oc * gin + icl) * pc.k;
+        for (uint kk = 0u; kk < pc.k; kk++) {
+            int idx = base_i + int(kk * pc.dilation);
+            if (pc.pad_mode != 0u) {
+                if (idx < 0) idx = 0;
+                else if (idx >= L) idx = L - 1;
+            } else {
+                if (idx < 0 || idx >= L) continue;
+            }
+            sum += input_[i_off + uint(idx)] * weight[w_off + kk];
+        }
+    }
+    if (pc.has_bias != 0u) sum += bias[oc];
+    output[oc * pc.out_l + ol] = sum;
+}

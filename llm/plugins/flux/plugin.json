@@ -1,7 +1,17 @@
 {
 	"name": "flux",
 	"version": "1.0",
+	"requires_core": 1,
 	"description": "Flux 2 (Klein): text to image, img2img and kontext editing, LoRA/LoKr.",
 	"nodes": "nodes.js",
-	"main": "main.js"
+	"main": "main.js",
+	"templates": [
+		{"file": "templates/flux-t2i.json", "title": "Flux 2 Text-to-Image", "description": "4-step Klein text-to-image"},
+		{"file": "templates/flux-kontext.json", "title": "Flux Kontext Edit", "description": "Reference-guided image editing"}
+	],
+	"models": [
+		{"name": "flux-2-klein-9b-Q8_0.gguf", "size": "~9.5 GB"},
+		{"name": "Qwen3-8B-Q8_0.gguf", "size": "~8.7 GB"},
+		{"name": "flux_vae.safetensors", "size": "~335 MB"}
+	]
 }

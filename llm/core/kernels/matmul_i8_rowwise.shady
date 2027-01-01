@@ -1,0 +1,77 @@
+// Exact F32 fallback: y[seq, out_dim] = scale[row_offset + n] * (x @ W_int8^T).
+// 32x32 output tile per workgroup, 256 threads each computing a 2x2 output patch.
+// Requires in_dim multiple of 4. Dispatch: ceil(seq/32) * ceil(out_dim/32).
+uint w[];
+float scale[];
+float x[];
+float y[];
+struct Push @pushconstant { uint out_dim; uint in_dim; uint seq_len; uint row_offset; }
+Push pc;
+shared float As[1024];    // [32 m][32 k]
+shared float Bs[1024];    // [32 n][32 k]
+struct ComputeIn { uint3 gid @builtin(workgroup_id); uint3 lid @builtin(local_invocation_id); }
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint tid = input.lid.x;
+    uint tm = tid / 16u;
+    uint tn = tid % 16u;
+    uint tiles_n = (pc.out_dim + 31u) / 32u;
+    uint tile_m = input.gid.x / tiles_n;
+    uint tile_n = input.gid.x % tiles_n;
+    uint m0 = tile_m * 32u;
+    uint n0 = tile_n * 32u;
+
+    float acc00 = 0.0;
+    float acc01 = 0.0;
+    float acc10 = 0.0;
+    float acc11 = 0.0;
+
+    uint in4 = pc.in_dim / 4u;
+    uint k_tiles = (pc.in_dim + 31u) / 32u;
+    for (uint kt = 0u; kt < k_tiles; kt++) {
+        uint kb = kt * 32u;
+        for (uint i = tid; i < 1024u; i += 256u) {
+            uint lm = i / 32u;
+            uint lk = i % 32u;
+            uint gm = m0 + lm;
+            uint gk = kb + lk;
+            As[i] = (gm < pc.seq_len && gk < pc.in_dim) ? x[gm * pc.in_dim + gk] : 0.0;
+        }
+        // Load 4 int8 bytes per iteration (256 threads = 1024 bytes = 32x32)
+        uint bn = tid / 8u;
+        uint bk4 = tid % 8u;
+        uint gn = n0 + bn;
+        uint gk4 = kb / 4u + bk4;
+        uint word = (gn < pc.out_dim && gk4 < in4) ? w[(pc.row_offset + gn) * in4 + gk4] : 0u;
+        uint b_at = bn * 32u + bk4 * 4u;
+        Bs[b_at + 0u] = float(sign_extend8(word & 255u));
+        Bs[b_at + 1u] = float(sign_extend8((word >> 8u) & 255u));
+        Bs[b_at + 2u] = float(sign_extend8((word >> 16u) & 255u));
+        Bs[b_at + 3u] = float(sign_extend8(word >> 24u));
+        barrier;
+
+        uint rm0 = tm * 2u;
+        uint rn0 = tn * 2u;
+        for (uint k = 0u; k < 32u; k++) {
+            float a0 = As[(rm0 + 0u) * 32u + k];
+            float a1 = As[(rm0 + 1u) * 32u + k];
+            float b0 = Bs[(rn0 + 0u) * 32u + k];
+            float b1 = Bs[(rn0 + 1u) * 32u + k];
+            acc00 += a0 * b0;
+            acc01 += a0 * b1;
+            acc10 += a1 * b0;
+            acc11 += a1 * b1;
+        }
+        barrier;
+    }
+
+    uint gm0 = m0 + tm * 2u;
+    uint gn0 = n0 + tn * 2u;
+    float s0 = (gn0 + 0u < pc.out_dim) ? scale[pc.row_offset + gn0 + 0u] : 0.0;
+    float s1 = (gn0 + 1u < pc.out_dim) ? scale[pc.row_offset + gn0 + 1u] : 0.0;
+    if (gm0 + 0u < pc.seq_len && gn0 + 0u < pc.out_dim) y[(gm0 + 0u) * pc.out_dim + gn0 + 0u] = acc00 * s0;
+    if (gm0 + 0u < pc.seq_len && gn0 + 1u < pc.out_dim) y[(gm0 + 0u) * pc.out_dim + gn0 + 1u] = acc01 * s1;
+    if (gm0 + 1u < pc.seq_len && gn0 + 0u < pc.out_dim) y[(gm0 + 1u) * pc.out_dim + gn0 + 0u] = acc10 * s0;
+    if (gm0 + 1u < pc.seq_len && gn0 + 1u < pc.out_dim) y[(gm0 + 1u) * pc.out_dim + gn0 + 1u] = acc11 * s1;
+}

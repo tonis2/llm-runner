@@ -1,0 +1,118 @@
+// NVFP4 (E2M1 nibble-packed, hi_first=true) + unswizzled F8_E4M3 1x16 block scales
+// + scalar weight_scale_2 + optional AWQ pre_quant_scale on x.
+// y[m, n] = scale2 * sum_k (x[m, k] * pqs[k]) * fp4(w[n, k]) * f8(ws[n, k / 16])
+// Requires in_dim multiple of 32.
+// Dispatch: ceil(seq/32) * ceil(out_dim/32).
+uint w[];
+uint ws[];
+float pqs[];
+float x[];
+float y[];
+struct Push @pushconstant {
+    uint out_dim; uint in_dim; uint seq_len; uint row_offset;
+    float scale2; uint has_pqs;
+}
+Push pc;
+shared float As[1024];    // [32 m][32 k]
+shared float Bs[1024];    // [32 n][32 k]
+struct ComputeIn { uint3 gid @builtin(workgroup_id); uint3 lid @builtin(local_invocation_id); }
+
+fn float fp4_e2m1(uint nib)
+{
+    uint mag = nib & 7u;
+    float v = 0.0;
+    if (mag == 1u) v = 0.5;
+    else if (mag == 2u) v = 1.0;
+    else if (mag == 3u) v = 1.5;
+    else if (mag == 4u) v = 2.0;
+    else if (mag == 5u) v = 3.0;
+    else if (mag == 6u) v = 4.0;
+    else if (mag == 7u) v = 6.0;
+    return (nib & 8u) != 0u ? -v : v;
+}
+
+fn float unpack_f8_e4m3(uint b)
+{
+    return float(ashalf(((b & 128u) << 8u) | ((b & 127u) << 7u)) * half(256.0));
+}
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint tid = input.lid.x;
+    uint tm = tid / 16u;
+    uint tn = tid % 16u;
+    uint tiles_n = (pc.out_dim + 31u) / 32u;
+    uint tile_m = input.gid.x / tiles_n;
+    uint tile_n = input.gid.x % tiles_n;
+    uint m0 = tile_m * 32u;
+    uint n0 = tile_n * 32u;
+
+    float acc00 = 0.0;
+    float acc01 = 0.0;
+    float acc10 = 0.0;
+    float acc11 = 0.0;
+
+    uint in_words = pc.in_dim / 8u;       // 8 FP4 elements per uint32
+    uint scale_cols = pc.in_dim / 16u;    // 1 FP8 scale per 16 elements
+    uint k_tiles = pc.in_dim / 32u;
+
+    for (uint kt = 0u; kt < k_tiles; kt++) {
+        uint kb = kt * 32u;
+        for (uint i = tid; i < 1024u; i += 256u) {
+            uint lm = i / 32u;
+            uint lk = i % 32u;
+            uint gm = m0 + lm;
+            uint gk = kb + lk;
+            float xv = 0.0;
+            if (gm < pc.seq_len) {
+                xv = x[gm * pc.in_dim + gk];
+                if (pc.has_pqs != 0u) xv = xv * pqs[gk];
+            }
+            As[i] = xv;
+        }
+        // 256 threads load 32 rows * 4 uints (128 uints) -> each thread 0..127 loads 8 FP4 values
+        if (tid < 128u) {
+            uint bn = tid / 4u;
+            uint chunk = tid % 4u;
+            uint gn = n0 + bn;
+            uint b_at = bn * 32u + chunk * 8u;
+            if (gn < pc.out_dim) {
+                uint abs_n = pc.row_offset + gn;
+                uint word = w[abs_n * in_words + kt * 4u + chunk];
+                uint sc_idx = abs_n * scale_cols + kt * 2u + (chunk / 2u);
+                uint sc_byte = (ws[sc_idx / 4u] >> ((sc_idx & 3u) * 8u)) & 255u;
+                float s = unpack_f8_e4m3(sc_byte);
+                for (uint bi = 0u; bi < 4u; bi++) {
+                    uint byte_v = (word >> (bi * 8u)) & 255u;
+                    Bs[b_at + bi * 2u + 0u] = fp4_e2m1((byte_v >> 4u) & 15u) * s;
+                    Bs[b_at + bi * 2u + 1u] = fp4_e2m1(byte_v & 15u) * s;
+                }
+            } else {
+                for (uint j = 0u; j < 8u; j++) Bs[b_at + j] = 0.0;
+            }
+        }
+        barrier;
+
+        uint rm0 = tm * 2u;
+        uint rn0 = tn * 2u;
+        for (uint k = 0u; k < 32u; k++) {
+            float a0 = As[(rm0 + 0u) * 32u + k];
+            float a1 = As[(rm0 + 1u) * 32u + k];
+            float b0 = Bs[(rn0 + 0u) * 32u + k];
+            float b1 = Bs[(rn0 + 1u) * 32u + k];
+            acc00 += a0 * b0;
+            acc01 += a0 * b1;
+            acc10 += a1 * b0;
+            acc11 += a1 * b1;
+        }
+        barrier;
+    }
+
+    uint gm0 = m0 + tm * 2u;
+    uint gn0 = n0 + tn * 2u;
+    float s2 = pc.scale2;
+    if (gm0 + 0u < pc.seq_len && gn0 + 0u < pc.out_dim) y[(gm0 + 0u) * pc.out_dim + gn0 + 0u] = acc00 * s2;
+    if (gm0 + 0u < pc.seq_len && gn0 + 1u < pc.out_dim) y[(gm0 + 0u) * pc.out_dim + gn0 + 1u] = acc01 * s2;
+    if (gm0 + 1u < pc.seq_len && gn0 + 0u < pc.out_dim) y[(gm0 + 1u) * pc.out_dim + gn0 + 0u] = acc10 * s2;
+    if (gm0 + 1u < pc.seq_len && gn0 + 1u < pc.out_dim) y[(gm0 + 1u) * pc.out_dim + gn0 + 1u] = acc11 * s2;
+}

@@ -1,0 +1,11 @@
+{
+	"nodes": [
+		{"id": "setup_note", "type": "core.note", "params": {"title": "Setup — SAM 3D Body Motion", "text": "Select your SAM 3D Body checkpoint folder and input frames:\n\n• model.path: sam-3d-body-dinov3 checkpoints folder\n• pose.frames: directory containing sequential PNG video frames\n\nExports motion.glb, motion.bvh, and raw frames.json into output/."}},
+		{"id": "model", "type": "sam3dbody.load", "params": {"path": ""}},
+		{"id": "pose", "type": "sam3dbody.pose_frames", "params": {"model": {"from": "model.model"}, "frames": "", "fps": 24, "smooth": 7}},
+		{"id": "clean", "type": "motion.clean_up", "params": {"motion": {"from": "pose.motion"}}},
+		{"id": "glb", "type": "motion.save_glb", "params": {"motion": {"from": "clean.motion"}, "path": "output/motion.glb"}},
+		{"id": "bvh", "type": "motion.save_bvh", "params": {"motion": {"from": "clean.motion"}, "path": "output/motion.bvh"}},
+		{"id": "frames", "type": "motion.save_frames", "params": {"motion": {"from": "pose.motion"}, "path": "output/frames.json"}}
+	]
+}

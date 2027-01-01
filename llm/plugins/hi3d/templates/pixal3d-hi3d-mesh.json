@@ -1,0 +1,10 @@
+{
+	"nodes": [
+		{"id": "setup_note", "type": "core.note", "params": {"title": "Setup — Pixal3D + Hi3D Mesh Pipeline", "text": "Requires both pixal3d and hi3d plugins installed.\n\nSelect your inputs and weights folders:\n• input: RGBA cutout PNG\n• pixal3d.weights: Pixal3D checkpoints folder (DINOv3, NAF, TRELLIS.2)\n• hi3d.weights: Hi3D v1.0 checkpoints folder\n\nSaves both the coarse (output/pixal3d-#.glb) and refined (output/hi3d-#.glb) meshes."}},
+		{"id": "input", "type": "core.load_image", "params": {"path": ""}},
+		{"id": "pixal3d", "type": "pixal3d.image_to_mesh", "params": {"image": {"from": "input.image"}, "weights": "", "seed": 42}},
+		{"id": "coarse", "type": "core.save_mesh", "params": {"mesh": {"from": "pixal3d.mesh"}, "path": "output/pixal3d-#.glb"}},
+		{"id": "hi3d", "type": "hi3d.refine_mesh", "params": {"image": {"from": "input.image"}, "mesh": {"from": "pixal3d.mesh"}, "weights": "", "seed": 42}},
+		{"id": "refined", "type": "core.save_mesh", "params": {"mesh": {"from": "hi3d.mesh"}, "path": "output/hi3d-#.glb"}}
+	]
+}

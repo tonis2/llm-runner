@@ -1,9 +1,10 @@
 {
 	"nodes": [
-		{"id": "vae", "type": "core.vae", "params": {"path": "/run/media/tonis/extra/AI models/qwen21_vae_stock.safetensors"}},
-		{"id": "text_encoder", "type": "core.text_encoder", "params": {"path": "/run/media/tonis/extra/AI models/Qwen3-VL-8B-Instruct-Q8_0.gguf"}},
+		{"id": "setup_note", "type": "core.note", "params": {"title": "Setup — Qwen-Image 2.1 Models", "text": "Download these weights and select each file on the loader nodes:\n\n• vae: qwen21_vae_stock.safetensors (~250 MB)\n• text_encoder: Qwen3-VL-8B-Instruct-Q8_0.gguf (~8.7 GB)\n• dit: qwen-image-2.1-Q8_0.gguf (or Turbo variant)\n\nTip: Use 40 steps with cfg=1 for the base model (or fewer steps for Turbo checkpoints)."}},
+		{"id": "vae", "type": "core.vae", "params": {"path": ""}},
+		{"id": "text_encoder", "type": "core.text_encoder", "params": {"path": ""}},
 		{"id": "prompt", "type": "qwenimage.text_encode", "params": {"encoder": {"from": "text_encoder.encoder"}, "prompt": "a photo of a red fox sitting in a snowy forest holding a wooden sign that says \"HELLO\""}},
-		{"id": "dit", "type": "qwenimage.load", "params": {"path": "/run/media/tonis/extra/AI models/qwen-image-2.1-Q8_0.gguf"}},
+		{"id": "dit", "type": "qwenimage.load", "params": {"path": ""}},
 		{"id": "sample", "type": "qwenimage.sample", "params": {"positive": {"from": "prompt.cond"}, "model": {"from": "dit.model"}, "width": 1024, "height": 1024, "steps": 40, "seed": 42, "cfg": 1}},
 		{"id": "decode", "type": "core.vae_decode", "params": {"vae": {"from": "vae.vae"}, "latent": {"from": "sample.latent"}}},
 		{"id": "save", "type": "core.save_image", "params": {"image": {"from": "decode.image"}, "path": "output/qwenimage-#.png"}}

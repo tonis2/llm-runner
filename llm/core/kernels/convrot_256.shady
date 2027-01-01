@@ -1,0 +1,48 @@
+// Online regular Hadamard rotation (ConvRot group_size=256):
+//   y[g] = x[g] @ H_256,  H_256 = H_4^{\otimes 4} / 16
+//   H_4 = [[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]]
+// Safe in-place (y == x) or out-of-place.
+// Dispatch: (total_groups, 1, 1), where total_groups = seq * (in_dim / 256).
+float x[];
+float y[];
+struct Push @pushconstant { uint total_groups; }
+Push pc;
+shared float s[256];
+struct ComputeIn { uint3 gid @builtin(workgroup_id); uint3 lid @builtin(local_invocation_id); }
+
+fn void main(ComputeIn input) @compute @threads(64, 1, 1)
+{
+    uint g = input.gid.x;
+    if (g >= pc.total_groups) return;
+    uint tid = input.lid.x;
+    uint base = g * 256u;
+
+    s[tid] = x[base + tid];
+    s[tid + 64u] = x[base + tid + 64u];
+    s[tid + 128u] = x[base + tid + 128u];
+    s[tid + 192u] = x[base + tid + 192u];
+    barrier;
+
+    uint stride = 1u;
+    for (uint stage = 0u; stage < 4u; stage++) {
+        uint blk = tid / stride;
+        uint off = tid % stride;
+        uint i0 = blk * (4u * stride) + off;
+        float a = s[i0];
+        float b = s[i0 + stride];
+        float c = s[i0 + 2u * stride];
+        float d = s[i0 + 3u * stride];
+        float sum = a + b + c + d;
+        s[i0] = sum - 2.0 * d;
+        s[i0 + stride] = sum - 2.0 * c;
+        s[i0 + 2u * stride] = sum - 2.0 * b;
+        s[i0 + 3u * stride] = sum - 2.0 * a;
+        barrier;
+        stride = stride * 4u;
+    }
+
+    y[base + tid] = s[tid] * 0.0625;
+    y[base + tid + 64u] = s[tid + 64u] * 0.0625;
+    y[base + tid + 128u] = s[tid + 128u] * 0.0625;
+    y[base + tid + 192u] = s[tid + 192u] * 0.0625;
+}

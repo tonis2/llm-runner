@@ -6,7 +6,10 @@ import { llm, image } from '/core/llm.js';
 import * as op from '/core/ops.js';
 import { httpJson, httpBytes, encodeQueryComponent } from '/core/http.js';
 import { Executor } from '/core/graph/executor.js';
-import { loadPlugins } from '/core/graph/plugins.js';
+import {
+	listPlugins, loadPlugin, loadPlugins, listTemplates,
+	fetchRegistry, installPlugin, uninstallPlugin,
+} from '/core/graph/plugins.js';
 import { numberedPath, makeDirFor } from '/core/graph/output.js';
 import { decodeLatent, FORMATS, vaeKind, KIND_FORMAT } from '/core/vae/latents.js';
 import { resolveTlsOptions, rememberHost, hostKeyOf } from './known_hosts.js';
@@ -30,19 +33,60 @@ export class LocalBackend {
 		this.label = 'local';
 		this.gpuName = '';
 		this.plugins = [];
+		this.loadedModules = new Set();
+		this.settings = {};
 		this.executor = null;
 		this.previewDecoder = null;
 		this.templates = [];
 	}
 
+	refreshLocalState() {
+		this.plugins = listPlugins(llm.root, this.settings);
+		for (const p of this.plugins) {
+			if (this.loadedModules.has(p.name) && !p.error && p.enabled !== false) p.loaded = true;
+		}
+		this.templates = listTemplates(this.plugins, llm.root);
+	}
+
 	async connect(settings) {
-		op.useMatrixCores(settings.matrix_cores ?? true);
-		this.plugins = await loadPlugins(llm.root, settings);
-		const dir = `${llm.root}/apps/graph/templates`;
-		this.templates = H.listDir(dir)
-			.filter((e) => !e.dir && e.name.endsWith('.json'))
-			.map((e) => ({ name: e.name.replace(/\.json$/, ''), path: `${dir}/${e.name}` }));
+		this.settings = settings ?? {};
+		op.useMatrixCores(this.settings.matrix_cores ?? true);
+		this.plugins = await loadPlugins(llm.root, this.settings);
+		this.loadedModules = new Set(this.plugins.filter((p) => p.loaded).map((p) => p.name));
+		this.templates = listTemplates(this.plugins, llm.root);
 		return { plugins: this.plugins, types: null, templates: this.templates, activeJobId: null };
+	}
+
+	async fetchRegistry(url = '') {
+		return fetchRegistry(url, this.settings);
+	}
+
+	async installPlugin(entry, { baseUrl = '', registryUrl = '', onProgress = null } = {}) {
+		const res = await installPlugin(entry, { root: llm.root, baseUrl, registryUrl, onProgress });
+		const needsRestart = this.loadedModules.has(res.id);
+		if (Array.isArray(this.settings.disabled_plugins)) {
+			this.settings.disabled_plugins = this.settings.disabled_plugins.filter((n) => n !== res.id);
+		}
+		this.refreshLocalState();
+		if (!needsRestart) {
+			const installed = this.plugins.find((p) => p.name === res.id);
+			if (installed && installed.nodes) {
+				const ok = await loadPlugin(installed, llm.root);
+				if (ok) this.loadedModules.add(installed.name);
+			}
+			this.templates = listTemplates(this.plugins, llm.root);
+		}
+		return { plugins: this.plugins, types: null, templates: this.templates, needsRestart, id: res.id, version: res.version };
+	}
+
+	async uninstallPlugin(name) {
+		const res = uninstallPlugin(name, { root: llm.root });
+		this.loadedModules.delete(res.id);
+		if (Array.isArray(this.settings.disabled_plugins)) {
+			this.settings.disabled_plugins = this.settings.disabled_plugins.filter((n) => n !== res.id);
+		}
+		this.refreshLocalState();
+		return { plugins: this.plugins, types: null, templates: this.templates, name: res.id };
 	}
 
 	async readTemplate(tpl) {
@@ -139,7 +183,7 @@ export class RemoteBackend {
 		]);
 		this.types = nodesRes.data || {};
 		this.plugins = pluginsRes.data || [];
-		this.templates = (templatesRes.data || []).map((t) => ({ name: t.name, path: `/templates/${encodeQueryComponent(t.name)}` }));
+		this.templates = this.mapTemplates(templatesRes.data || []);
 		this.connected = true;
 		return {
 			plugins: this.plugins,
@@ -148,6 +192,54 @@ export class RemoteBackend {
 			activeJobId: this.activeJobId,
 			serverSettings: this.serverSettings,
 		};
+	}
+
+	mapTemplates(list) {
+		return (list || []).map((t) => {
+			const id = t.id || t.name;
+			return {
+				...t,
+				id,
+				plugin: t.plugin || 'other',
+				title: t.title || t.name,
+				description: t.description || '',
+				requires: Array.isArray(t.requires) ? t.requires : [],
+				missingPlugins: Array.isArray(t.missingPlugins) ? t.missingPlugins : [],
+				path: `/templates/${String(id).split('/').map(encodeQueryComponent).join('/')}`,
+			};
+		});
+	}
+
+	async fetchRegistry(url = '') {
+		const q = url ? `?url=${encodeQueryComponent(url)}` : '';
+		const res = await httpJson(`${this.url}/plugins/registry${q}`, this.reqOpts({ timeoutMs: 25000 }));
+		return res.data;
+	}
+
+	async installPlugin(entry, { registryUrl = '' } = {}) {
+		const res = await httpJson(`${this.url}/plugins/install`, this.reqOpts({
+			method: 'POST',
+			body: { id: entry.id || entry.name, ...(registryUrl ? { url: registryUrl } : {}) },
+			timeoutMs: 120000,
+		}));
+		const d = res.data || {};
+		this.plugins = d.plugins || this.plugins;
+		this.types = d.types || this.types;
+		this.templates = this.mapTemplates(d.templates || []);
+		return { plugins: this.plugins, types: this.types, templates: this.templates, needsRestart: !!d.needsRestart, id: d.id, version: d.version };
+	}
+
+	async uninstallPlugin(name) {
+		const res = await httpJson(`${this.url}/plugins/uninstall`, this.reqOpts({
+			method: 'POST',
+			body: { name },
+			timeoutMs: 30000,
+		}));
+		const d = res.data || {};
+		this.plugins = d.plugins || this.plugins;
+		this.types = d.types || this.types;
+		this.templates = this.mapTemplates(d.templates || []);
+		return { plugins: this.plugins, types: this.types, templates: this.templates, name: d.name || name };
 	}
 
 	async readTemplate(tpl) {

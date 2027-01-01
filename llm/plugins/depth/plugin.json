@@ -1,7 +1,12 @@
 {
 	"name": "depth",
 	"version": "1.0",
+	"requires_core": 1,
 	"description": "Depth Anything V2: depth maps and tiling height maps.",
 	"nodes": "nodes.js",
-	"main": "main.js"
+	"main": "main.js",
+	"templates": [],
+	"models": [
+		{"name": "Depth Anything V2 weights", "size": "Small/Base/Large"}
+	]
 }

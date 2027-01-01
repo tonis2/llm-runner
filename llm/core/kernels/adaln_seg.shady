@@ -1,0 +1,27 @@
+// Segment-aware AdaLN modulate / gated residual add on [seq, dim].
+// mode == 0: out[seg_start + r, d] = src[seg_start + r, d] * (1 + mod[scale_off + d]) + mod[shift_off + d]
+// mode == 1: out[seg_start + r, d] += src[seg_start + r, d] * mod[shift_off + d]
+// Dispatch: ceil(seg_len * dim / 256).
+float src[];
+float mod[];
+float dst[];
+struct Push @pushconstant {
+    uint seg_start; uint seg_len; uint dim;
+    uint shift_off; uint scale_off; uint mode;
+}
+Push pc;
+struct ComputeIn { uint3 id @builtin(global_invocation_id); }
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint i = input.id.x;
+    if (i >= pc.seg_len * pc.dim) return;
+    uint r = i / pc.dim;
+    uint d = i % pc.dim;
+    uint idx = (pc.seg_start + r) * pc.dim + d;
+    if (pc.mode == 0u) {
+        dst[idx] = src[idx] * (1.0 + mod[pc.scale_off + d]) + mod[pc.shift_off + d];
+    } else {
+        dst[idx] = dst[idx] + src[idx] * mod[pc.shift_off + d];
+    }
+}

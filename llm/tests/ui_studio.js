@@ -80,9 +80,9 @@ function makePattern(path, w, h, mode) {
 	const savedClip = three.clipboard.read();
 
 	// Load the Qwen-Image Edit template for the primary screenshot.
-	const qwenTpl = JSON.parse(llm.readText(`${llm.root}/apps/graph/templates/qwenimage-edit.json`));
+	const qwenTpl = JSON.parse(llm.readText(`${llm.root}/plugins/qwenimage/templates/qwenimage-edit.json`));
 	app.doc = new Doc(qwenTpl);
-	app.doc.path = `${llm.root}/apps/graph/templates/qwenimage-edit.json`;
+	app.doc.path = `${llm.root}/plugins/qwenimage/templates/qwenimage-edit.json`;
 	app.doc.addGroupAround(['prompt', 'sample'], 'Prompt & Sampling', GROUP_PALETTE[1].color);
 	app.doc.toggleCollapse('vae');
 	app.widgets.canvas.autoFrame = true;

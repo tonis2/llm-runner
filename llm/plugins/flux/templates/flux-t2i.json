@@ -1,0 +1,12 @@
+{
+	"nodes": [
+		{"id": "setup_note", "type": "core.note", "params": {"title": "Setup — Flux 2 (Klein) Models", "text": "Download these weights and select each file on the loader nodes:\n\n• text_encoder: Qwen3-8B-Q8_0.gguf (~8.7 GB)\n• vae: flux_vae.safetensors (~335 MB)\n• dit: flux-2-klein-9b-Q8_0.gguf (~9.5 GB)\n\nTip: 4 steps with CFG off is the default for Klein. Keep save path relative (output/flux-#.png) or pick your own folder."}},
+		{"id": "text_encoder", "type": "core.text_encoder", "params": {"path": ""}},
+		{"id": "prompt", "type": "flux.text_encode", "params": {"encoder": {"from": "text_encoder.encoder"}, "prompt": "a photo of a red fox sitting in a snowy forest, soft morning light", "text_pad": 0}},
+		{"id": "vae", "type": "core.vae", "params": {"path": ""}},
+		{"id": "dit", "type": "flux.load", "params": {"path": ""}},
+		{"id": "sample", "type": "flux.sample", "params": {"cond": {"from": "prompt.cond"}, "model": {"from": "dit.model"}, "width": 1024, "height": 1024, "steps": 4, "seed": 42}},
+		{"id": "decode", "type": "core.vae_decode", "params": {"vae": {"from": "vae.vae"}, "latent": {"from": "sample.latent"}}},
+		{"id": "save", "type": "core.save_image", "params": {"image": {"from": "decode.image"}, "path": "output/flux-#.png"}}
+	]
+}

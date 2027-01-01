@@ -1,7 +1,14 @@
 {
 	"name": "sam3dbody",
 	"version": "0.2",
+	"requires_core": 1,
 	"description": "SAM 3D Body: a person in an image to a posed MHR rig, or video frames to a motion clip (GLB, BVH).",
 	"nodes": "nodes.js",
-	"main": "main.js"
+	"main": "main.js",
+	"templates": [
+		{"file": "templates/sam3dbody-motion.json", "title": "SAM 3D Body Motion", "description": "Video frames to MHR GLB/BVH motion", "requires": ["sam3dbody"]}
+	],
+	"models": [
+		{"name": "sam-3d-body-dinov3/ weights folder", "size": "SAM 3D Body checkpoints"}
+	]
 }

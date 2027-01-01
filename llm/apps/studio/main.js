@@ -49,7 +49,7 @@ function loadLastGraph() {
 	if (app.backend?.isRemote) {
 		return app.settings.remotes?.[app.backend.url]?.last_graph ?? null;
 	}
-	return app.settings.last_graph ?? `${llm.root}/apps/graph/templates/zimage-t2i.json`;
+	return app.settings.last_graph ?? null;
 }
 
 function applyDoc(graph, { path = null, template = false } = {}) {
@@ -96,7 +96,35 @@ app.actions = {
 		if (!tpl) return;
 		const graph = await app.backend.readTemplate(tpl);
 		applyDoc(graph, { template: true });
-		app.say(`template ${tpl.name}`);
+		if (tpl.missingPlugins?.length) {
+			app.say(`template ${tpl.title || tpl.name} (requires plugin: ${tpl.missingPlugins.join(', ')})`, true);
+		} else {
+			app.say(`template ${tpl.title || tpl.name}`);
+		}
+	},
+
+	applyPluginUpdate(info) {
+		app.plugins = info.plugins ?? app.plugins;
+		clearVaeFormats();
+		if (info.types) refreshTypes(info.types);
+		else refreshTypes();
+		app.refresh();
+	},
+
+	openPlugins(tab = 'installed') {
+		const d = app.widgets.dialogs;
+		if (!d) return;
+		const src = app.backend?.isRemote ? app.backend.serverSettings : app.settings;
+		d.settingsText = src.preview_vae ?? '';
+		d.settingsMatrixCores = src.matrix_cores ?? true;
+		d.settingsRegistry = src.plugin_registry ?? '';
+		d.settingsModelDir = src.model_dir ?? '';
+		d.pluginsTab = tab;
+		d.plugins = true;
+		if (tab === 'browse' && d.registryPlugins.length === 0 && !d.registryLoading) {
+			d.loadRegistry();
+		}
+		d.update();
 	},
 
 	save(path = app.doc.path) {

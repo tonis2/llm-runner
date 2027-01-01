@@ -9,7 +9,10 @@ import * as op from '/core/ops.js';
 import { setBreather } from '/core/gpu.js';
 import { Executor, Cancelled } from '/core/graph/executor.js';
 import { catalogue } from '/core/graph/registry.js';
-import { writeSettings } from '/core/graph/plugins.js';
+import {
+	writeSettings, listPlugins, loadPlugin, listTemplates as discoverTemplates,
+	fetchRegistry, installPlugin, uninstallPlugin,
+} from '/core/graph/plugins.js';
 import { decodeLatent, FORMATS, vaeKind, KIND_FORMAT } from '/core/vae/latents.js';
 
 const H = globalThis.__llm;
@@ -52,6 +55,8 @@ function mimeForPath(path) {
 	if (lower.endsWith('.glb')) return 'model/gltf-binary';
 	if (lower.endsWith('.json')) return 'application/json';
 	if (lower.endsWith('.bvh') || lower.endsWith('.txt')) return 'text/plain; charset=utf-8';
+	if (lower.endsWith('.mp4')) return 'video/mp4';
+	if (lower.endsWith('.wav')) return 'audio/wav';
 	return 'application/octet-stream';
 }
 
@@ -82,6 +87,7 @@ export function createServerApi(state, { readGraph, describe }) {
 	let pendingJobId = null;
 	let previewDecoder = null;
 	let pumping = false;
+	const loadedModules = new Set(state.plugins.filter((p) => p.loaded).map((p) => p.name));
 
 	function sendJson(id, status, data) {
 		H.serverRespond(id, status, 'application/json', JSON.stringify(data));
@@ -97,10 +103,25 @@ export function createServerApi(state, { readGraph, describe }) {
 	}
 
 	function listTemplates() {
-		const dir = `${llm.root}/apps/graph/templates`;
-		return H.listDir(dir)
-			.filter((e) => !e.dir && e.name.endsWith('.json'))
-			.map((e) => ({ name: e.name.replace(/\.json$/, ''), file: e.name }));
+		return discoverTemplates(state.plugins, llm.root);
+	}
+
+	function publicSettings() {
+		return {
+			disabled_plugins: state.settings.disabled_plugins ?? [],
+			preview_vae: state.settings.preview_vae ?? '',
+			matrix_cores: state.settings.matrix_cores ?? true,
+			plugin_registry: state.settings.plugin_registry ?? '',
+			model_dir: state.settings.model_dir ?? '',
+		};
+	}
+
+	function refreshPluginsState() {
+		state.plugins = listPlugins(llm.root, state.settings);
+		for (const p of state.plugins) {
+			if (loadedModules.has(p.name) && !p.error && p.enabled !== false) p.loaded = true;
+		}
+		return state.plugins;
 	}
 
 	async function previewFor(latent) {
@@ -180,7 +201,7 @@ export function createServerApi(state, { readGraph, describe }) {
 		if (job.events.length > 500) job.events.splice(0, job.events.length - 500);
 	}
 
-	function handleRequest(req) {
+	async function handleRequest(req) {
 		const id = req.id;
 		const method = req.method;
 		const path = req.path;
@@ -197,31 +218,88 @@ export function createServerApi(state, { readGraph, describe }) {
 					tls: sInfo.tls,
 					fingerprint: sInfo.fingerprint,
 					activeJobId: activeJobId ?? pendingJobId,
-					settings: {
-						disabled_plugins: state.settings.disabled_plugins ?? [],
-						preview_vae: state.settings.preview_vae ?? '',
-						matrix_cores: state.settings.matrix_cores ?? true,
-					},
+					settings: publicSettings(),
 				});
 			}
 			if (method === 'GET' && path === '/nodes') return sendJson(id, 200, catalogue());
 			if (method === 'GET' && path === '/plugins') return sendJson(id, 200, state.plugins);
+			if (method === 'GET' && path === '/plugins/registry') {
+				if (activeJobId !== null || pendingJobId !== null) {
+					return sendJson(id, 409, { error: 'cannot manage plugins while a job is running' });
+				}
+				const reg = await fetchRegistry(q.url || '', state.settings);
+				return sendJson(id, 200, reg);
+			}
+			if (method === 'POST' && path === '/plugins/install') {
+				if (activeJobId !== null || pendingJobId !== null) {
+					return sendJson(id, 409, { error: 'cannot manage plugins while a job is running' });
+				}
+				const body = req.body ? JSON.parse(req.body) : {};
+				const wantId = String(body.id || body.name || '').trim();
+				if (!wantId) return sendJson(id, 400, { error: 'missing plugin id' });
+				const reg = await fetchRegistry(body.url || '', state.settings);
+				const entry = reg.plugins.find((e) => (e.id || e.name) === wantId || e.name === wantId);
+				if (!entry) return sendJson(id, 404, { error: `plugin '${wantId}' not found in registry` });
+				const res = await installPlugin(entry, { root: llm.root, baseUrl: reg.baseUrl, registryUrl: reg.url });
+				if (Array.isArray(state.settings.disabled_plugins) && state.settings.disabled_plugins.includes(res.id)) {
+					state.settings.disabled_plugins = state.settings.disabled_plugins.filter((n) => n !== res.id);
+					writeSettings(state.settings);
+				}
+				let needsRestart = loadedModules.has(res.id);
+				refreshPluginsState();
+				if (!needsRestart) {
+					const installed = state.plugins.find((p) => p.name === res.id);
+					if (installed && installed.nodes) {
+						const ok = await loadPlugin(installed, llm.root);
+						if (ok) loadedModules.add(installed.name);
+					}
+				}
+				return sendJson(id, 200, {
+					ok: true,
+					id: res.id,
+					version: res.version,
+					needsRestart,
+					plugins: state.plugins,
+					types: catalogue(),
+					templates: listTemplates(),
+				});
+			}
+			if (method === 'POST' && path === '/plugins/uninstall') {
+				if (activeJobId !== null || pendingJobId !== null) {
+					return sendJson(id, 409, { error: 'cannot manage plugins while a job is running' });
+				}
+				const body = req.body ? JSON.parse(req.body) : {};
+				const wantName = String(body.name || body.id || '').trim();
+				if (!wantName) return sendJson(id, 400, { error: 'missing plugin name' });
+				const res = uninstallPlugin(wantName, { root: llm.root });
+				loadedModules.delete(res.id);
+				if (Array.isArray(state.settings.disabled_plugins) && state.settings.disabled_plugins.includes(res.id)) {
+					state.settings.disabled_plugins = state.settings.disabled_plugins.filter((n) => n !== res.id);
+					writeSettings(state.settings);
+				}
+				refreshPluginsState();
+				return sendJson(id, 200, {
+					ok: true,
+					name: res.id,
+					plugins: state.plugins,
+					types: catalogue(),
+					templates: listTemplates(),
+				});
+			}
 			if (method === 'GET' && path === '/templates') return sendJson(id, 200, listTemplates());
 			if (method === 'GET' && path.startsWith('/templates/')) {
-				const name = decodeQueryComponent(path.slice('/templates/'.length));
-				if (!name || name.includes('/') || name.includes('..') || name.includes('\\')) {
+				const rawName = path.slice('/templates/'.length).split('/').map(decodeQueryComponent).join('/');
+				const clean = rawName.replace(/\.json$/, '');
+				if (!clean || clean.includes('..') || clean.includes('\\') || clean.startsWith('/')) {
 					return sendJson(id, 400, { error: 'invalid template name' });
 				}
-				const file = `${llm.root}/apps/graph/templates/${name.endsWith('.json') ? name : name + '.json'}`;
-				if (!llm.exists(file)) return sendJson(id, 404, { error: `no template '${name}'` });
-				return sendJson(id, 200, JSON.parse(llm.readText(file)));
+				const all = listTemplates();
+				const tpl = all.find((t) => t.id === clean) ?? all.find((t) => t.name === clean);
+				if (!tpl || !llm.exists(tpl.path)) return sendJson(id, 404, { error: `no template '${clean}'` });
+				return sendJson(id, 200, JSON.parse(llm.readText(tpl.path)));
 			}
 			if (method === 'GET' && path === '/settings') {
-				return sendJson(id, 200, {
-					disabled_plugins: state.settings.disabled_plugins ?? [],
-					preview_vae: state.settings.preview_vae ?? '',
-					matrix_cores: state.settings.matrix_cores ?? true,
-				});
+				return sendJson(id, 200, publicSettings());
 			}
 			if (method === 'POST' && path === '/settings') {
 				const patch = req.body ? JSON.parse(req.body) : {};
@@ -230,6 +308,12 @@ export function createServerApi(state, { readGraph, describe }) {
 					state.settings.preview_vae = patch.preview_vae.trim() || undefined;
 					previewDecoder = null;
 				}
+				if (typeof patch.plugin_registry === 'string') {
+					state.settings.plugin_registry = patch.plugin_registry.trim() || undefined;
+				}
+				if (typeof patch.model_dir === 'string') {
+					state.settings.model_dir = patch.model_dir.trim() || undefined;
+				}
 				if (typeof patch.matrix_cores === 'boolean') {
 					state.settings.matrix_cores = patch.matrix_cores;
 					op.useMatrixCores(patch.matrix_cores);
@@ -237,11 +321,7 @@ export function createServerApi(state, { readGraph, describe }) {
 				writeSettings(state.settings);
 				return sendJson(id, 200, {
 					ok: true,
-					settings: {
-						disabled_plugins: state.settings.disabled_plugins ?? [],
-						preview_vae: state.settings.preview_vae ?? '',
-						matrix_cores: state.settings.matrix_cores ?? true,
-					},
+					settings: publicSettings(),
 				});
 			}
 			if (method === 'POST' && path === '/jobs') {
@@ -406,21 +486,21 @@ export function createServerApi(state, { readGraph, describe }) {
 		}
 	}
 
-	function drainPending() {
+	async function drainPending() {
 		const queued = globalThis.__llm_pending_reqs ?? [];
 		if (queued.length) {
 			globalThis.__llm_pending_reqs = [];
-			for (const req of queued) handleRequest(req);
+			for (const req of queued) await handleRequest(req);
 		}
 		const polled = H.serverPump();
-		for (const req of polled) handleRequest(req);
+		for (const req of polled) await handleRequest(req);
 	}
 
 	async function pumpAsync() {
 		if (pumping) return;
 		pumping = true;
 		try {
-			drainPending();
+			await drainPending();
 		} finally {
 			pumping = false;
 		}

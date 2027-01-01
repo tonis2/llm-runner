@@ -1,0 +1,34 @@
+// Exact F32-accumulated F16 matmul with optional bias, scale, and accumulate.
+// 1D dispatch avoids the 65535 Y/Z workgroup limit (e.g. AdaLN out_dim = 96768).
+// Dispatch: ceil(seq_len * out_dim / 256).
+uint w[];
+float bias[];
+float x[];
+float y[];
+struct Push @pushconstant {
+    uint out_dim; uint in_dim; uint seq_len; uint row_offset;
+    float scale; uint accumulate; uint has_bias;
+}
+Push pc;
+struct ComputeIn { uint3 id @builtin(global_invocation_id); }
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint idx = input.id.x;
+    uint total = pc.seq_len * pc.out_dim;
+    if (idx >= total) return;
+    uint s = idx / pc.out_dim;
+    uint o = idx % pc.out_dim;
+    uint w_base = (pc.row_offset + o) * pc.in_dim;
+    uint x_base = s * pc.in_dim;
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.in_dim; k++) {
+        uint hidx = w_base + k;
+        uint word = w[hidx >> 1u];
+        float wv = unpack_f16((hidx & 1u) != 0u ? (word >> 16u) : (word & 65535u));
+        acc += wv * x[x_base + k];
+    }
+    float v = acc * pc.scale;
+    if (pc.has_bias != 0u) v += bias[pc.row_offset + o];
+    y[idx] = (pc.accumulate != 0u) ? (y[idx] + v) : v;
+}

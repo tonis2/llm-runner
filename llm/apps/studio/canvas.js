@@ -6,7 +6,7 @@ import { image } from '/core/llm.js';
 import { accepts } from '/core/graph/types.js';
 import { app, run, cancel, setImage, safe } from './app.js';
 import { allTypes, defOf, isSetting, isWired } from './doc.js';
-import { layoutOf } from './layout.js';
+import { layoutOf, noteTextHeight } from './layout.js';
 import { editor, visibleCardInputs } from './fields.js';
 import { addToQueue, runQueue, stopQueueAfterCurrent, queueCounts } from './queue.js';
 import { openLightbox } from './lightbox.js';
@@ -108,16 +108,18 @@ export class GraphCanvas extends three.Widget {
 
 		doc.nodes.forEach((n, i) => {
 			const def = defOf(n.type);
+			const isNote = n.type === 'core.note';
 			const state = app.nodeState[n.id];
 			const timing = app.nodeTiming?.[n.id];
-			const tag = n.muted ? 'muted'
-				: state === 'cached' ? 'cached'
-					: typeof timing === 'number' ? `${(timing / 1000).toFixed(1)}s`
-						: n.id;
+			const tag = isNote ? ''
+				: n.muted ? 'muted'
+					: state === 'cached' ? 'cached'
+						: typeof timing === 'number' ? `${(timing / 1000).toFixed(1)}s`
+							: n.id;
 			nodes.push({
 				pos: n.pos,
 				width: nodeWidthOf(def),
-				title: def.title,
+				title: isNote ? (n.params?.title || def.title) : def.title,
 				tag,
 				header: categoryColor(def),
 				selected: selection.has(n.id),
@@ -127,6 +129,7 @@ export class GraphCanvas extends three.Widget {
 				collapsed: !!n.collapsed,
 				progress: state === 'running' && p && p.node === n.id && p.total ? p.step / p.total : 0,
 			});
+			if (isNote) return;
 			const isRemote = !!app.backend?.isRemote;
 			const visibleSet = new Set(visibleCardInputs(n, def, app.advancedOpen.has(n.id), isRemote).shown.map((x) => x.name));
 			for (const input of def.inputs) {
@@ -185,6 +188,17 @@ export class GraphCanvas extends three.Widget {
 	body(n, portOf) {
 		const def = defOf(n.type);
 		const inner = nodeWidthOf(def) - 2 * NODE_PAD;
+		if (n.type === 'core.note') {
+			const textInput = (def.inputs ?? []).find((i) => i.name === 'text');
+			if (!textInput) return null;
+			return editor(n, textInput, {
+				key: `field:${n.id}:text`,
+				width: inner,
+				height: noteTextHeight(n),
+				textSize: 11,
+				compact: true,
+			});
+		}
 		const isRemote = !!app.backend?.isRemote;
 		const expanded = app.advancedOpen.has(n.id);
 		const { shown } = visibleCardInputs(n, def, expanded, isRemote);
@@ -312,10 +326,25 @@ export class GraphCanvas extends three.Widget {
 			}, ...cards),
 		];
 		if (doc.nodes.length === 0 && doc.groups.length === 0) {
+			const hasTemplates = (app.backend?.templates?.length ?? 0) > 0;
 			children.push(new Anchored({ h: 'center', v: 'center' },
-				new Column({ gap: 6, cross: 'center' },
+				new Column({ gap: 10, cross: 'center' },
 					new Label('Empty canvas', { textSize: 15, color: THEME.text }),
-					new Label('Press Space, right-click to add a node, or pick a template from the left rail.', { textSize: 12, color: THEME.dim }),
+					new Label('Press Space, right-click to add a node, or start from a plugin template.', { textSize: 12, color: THEME.dim }),
+					new Row({ gap: 8 },
+						...(hasTemplates ? [
+							new Button('Open Templates', safe(() => {
+								app.drawerTab = 'templates';
+								app.widgets.chrome?.relayout();
+							}), { key: 'emptyOpenTemplates', size: [126, 28], textSize: 12, color: THEME.accent }),
+						] : []),
+						new Button('Install Plugins…', safe(() => app.actions.openPlugins?.('browse')), {
+							key: 'emptyInstallPlugins',
+							size: [126, 28],
+							textSize: 12,
+							...(hasTemplates ? { color: THEME.control } : { color: THEME.accent }),
+						}),
+					),
 				)));
 		}
 		children.push(this.floatingRunPill());

@@ -14,7 +14,7 @@ import std::collections::object;
 struct SafetensorsTensorInfo {
     String name;
     String dtype;       // "F32", "F16", "BF16"
-    ulong[4] shape;
+    ulong[8] shape;
     uint n_dims;
     ulong data_start;   // offset from end of header
     ulong data_end;
@@ -158,8 +158,12 @@ fn SafetensorsFile? from_header(mmap::FileMmap mm, String header_str, char* data
             // Parse shape array
             Object* shape_arr = tensor_obj.get("shape")!;
             uint n_dims = (uint)shape_arr.get_len();
-            ulong[4] shape = { 0, 0, 0, 0 };
-            for (uint i = 0; i < n_dims && i < 4; i++) {
+            if (n_dims > 8) {
+                io::printfn("Error: safetensors tensor '%s' has %d dimensions (max 8)", key, n_dims);
+                return FILE_NOT_FOUND~;
+            }
+            ulong[8] shape = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            for (uint i = 0; i < n_dims; i++) {
                 shape[i] = shape_arr.get_ulong_at(i)!;
             }
 

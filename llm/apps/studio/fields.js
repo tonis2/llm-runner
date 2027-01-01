@@ -28,6 +28,9 @@ export function isAdvancedInput(def, input, isRemote = false) {
 }
 
 export function visibleCardInputs(n, def, showAdvanced = false, isRemote = false) {
+	if (n.type === 'core.note') {
+		return { shown: (def.inputs ?? []).filter((i) => i.name === 'text'), hiddenCount: 0 };
+	}
 	const shown = [];
 	let hiddenCount = 0;
 	for (const input of def.inputs ?? []) {
@@ -148,17 +151,19 @@ export function editor(n, input, { key, width, height = 0, textSize = 12, compac
 		}
 		case 'PATH': {
 			const pick = () => app.widgets.dialogs.pickFile(n.id, input);
+			const missingReq = !input.optional && !v;
 			if (compact) {
 				const shown = v ? baseName(v) : `Choose ${input.kind || 'file'}…`;
 				const maxChars = Math.max(12, Math.floor((width - side - gap - 14) / 6.3));
 				const clipped = shown.length > maxChars ? `${shown.slice(0, maxChars - 1)}…` : shown;
-				return new Tooltip(v || `Choose ${input.kind || 'file'}`,
+				const tip = missingReq ? `Required: choose ${input.kind || 'file'} (see Setup Note)` : (v || `Choose ${input.kind || 'file'}`);
+				return new Tooltip(tip,
 					new Row({ gap, cross: 'center' },
 						new Button(clipped, safe(pick), {
 							key: `${key}:pill`,
 							size: [width - side - gap, btnH],
 							textSize: 11,
-							textColor: v ? THEME.text : THEME.dim,
+							textColor: missingReq ? THEME.warning : (v ? THEME.text : THEME.dim),
 						}),
 						new Button('…', safe(pick), { key: `${key}:button`, size: [side, btnH], textSize }),
 					),
@@ -180,7 +185,7 @@ export function editor(n, input, { key, width, height = 0, textSize = 12, compac
 				size: [width, input.multiline ? height : 0],
 				textSize,
 				multiline: !!input.multiline,
-				placeholder: input.multiline ? 'Enter prompt…' : input.name,
+				placeholder: n.type === 'core.note' ? 'Write notes or setup instructions…' : (input.multiline ? 'Enter prompt…' : input.name),
 				onChange: safe((t) => { app.doc.beginFieldEdit(); setLive(t); }),
 				onSubmit: safe(() => app.doc.endFieldEdit(`edit ${n.id}.${input.name}`)),
 			});

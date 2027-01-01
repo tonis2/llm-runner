@@ -1,7 +1,18 @@
 {
 	"name": "qwenimage",
 	"version": "1.0",
+	"requires_core": 1,
 	"description": "Qwen-Image 2.1: text to image and image editing with reference images.",
 	"nodes": "nodes.js",
-	"main": "main.js"
+	"main": "main.js",
+	"templates": [
+		{"file": "templates/qwenimage-t2i.json", "title": "Qwen-Image 2.1 T2I", "description": "Text-to-image generation"},
+		{"file": "templates/qwenimage-edit.json", "title": "Qwen-Image 2.1 Edit", "description": "Reference-image editing with vision"}
+	],
+	"models": [
+		{"name": "qwen-image-2.1-Q8_0.gguf", "size": "~20 GB"},
+		{"name": "Qwen3-VL-8B-Instruct-Q8_0.gguf", "size": "~8.7 GB"},
+		{"name": "mmproj-F16.gguf", "size": "~1.4 GB", "optional": true},
+		{"name": "qwen21_vae_stock.safetensors", "size": "~250 MB"}
+	]
 }

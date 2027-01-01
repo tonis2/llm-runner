@@ -1,0 +1,9 @@
+{
+	"nodes": [
+		{"id": "setup_note", "type": "core.note", "params": {"title": "Setup — Hi3D Mesh Refinement", "text": "Prepare the Hi3D v1.0 weights folder and select your inputs:\n\n• input: RGBA cutout PNG matching the coarse mesh\n• coarse: input coarse .glb mesh\n• hi3d.weights: folder containing Hi3D v1.0 checkpoints (DINOv2, CLIP, Sparc3D, PTv3)\n\nOutput writes to output/hi3d-#.glb."}},
+		{"id": "input", "type": "core.load_image", "params": {"path": ""}},
+		{"id": "coarse", "type": "core.load_mesh", "params": {"path": ""}},
+		{"id": "hi3d", "type": "hi3d.refine_mesh", "params": {"image": {"from": "input.image"}, "mesh": {"from": "coarse.mesh"}, "weights": "", "seed": 42}},
+		{"id": "refined", "type": "core.save_mesh", "params": {"mesh": {"from": "hi3d.mesh"}, "path": "output/hi3d-#.glb"}}
+	]
+}

@@ -1,0 +1,25 @@
+// Snake / SnakeBeta activation in place on [channels, length]:
+//   is_log == 1 (SnakeBeta): a = exp(alpha[c]), b = exp(beta[c])
+//   is_log == 0 (Snake1d):   a = alpha[c],      b = alpha[c]
+//   x[c, t] += sin(a * x[c, t])^2 / (b + 1e-9)
+// Dispatch: ceil(channels * length / 256).
+float x[];
+float alpha[];
+float beta[];
+struct Push @pushconstant { uint channels; uint length; uint is_log; }
+Push pc;
+struct ComputeIn { uint3 id @builtin(global_invocation_id); }
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint i = input.id.x;
+    uint total = pc.channels * pc.length;
+    if (i >= total) return;
+    uint c = i / pc.length;
+    float a = alpha[c];
+    float b = (pc.is_log != 0u) ? exp(beta[c]) : a;
+    if (pc.is_log != 0u) a = exp(a);
+    float v = x[i];
+    float s = sin(a * v);
+    x[i] = v + (s * s) / (b + 1e-9);
+}

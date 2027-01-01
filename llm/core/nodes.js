@@ -9,6 +9,15 @@ import { vaeKind, KIND_FORMAT, FORMATS, encodeImage, decodeLatent } from '/core/
 import { readMeshGlb, meshGlb, vertexNormals } from '/core/mesh/glb.js';
 
 defineNodes('core', {
+	'core.note': {
+		title: 'Note',
+		category: 'notes',
+		description: 'Sticky note / setup instructions on the canvas. Ignored when running the graph.',
+		inputs: { title: 'STRING=Note', text: 'STRING*=' },
+		outputs: {},
+		run() { return {}; },
+	},
+
 	'core.load_image': {
 		title: 'Load image',
 		category: 'image',

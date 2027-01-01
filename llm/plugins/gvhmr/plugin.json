@@ -1,7 +1,12 @@
 {
 	"name": "gvhmr",
 	"version": "0.1",
+	"requires_core": 1,
 	"description": "GVHMR: world-grounded 3D human motion capture from video (SMPL-X 22-joint GLB, BVH).",
 	"nodes": "nodes.js",
-	"main": "main.js"
+	"main": "main.js",
+	"templates": [],
+	"models": [
+		{"name": "gvhmr/ checkpoints folder", "size": "GVHMR, HMR2, ViTPose, DPVO"}
+	]
 }

@@ -72,6 +72,7 @@ export const CATEGORY_COLOR = {
 	motion: hex(0x332440),
 	pose: hex(0x3f291e),
 	creature: hex(0x283622),
+	notes: hex(0x3a321c),
 	output: hex(0x1a382c),
 	missing: hex(0x521d20),
 };
@@ -87,6 +88,7 @@ export const CATEGORY_ACCENT = {
 	motion: hex(0xc280f5),
 	pose: hex(0xf59952),
 	creature: hex(0x8fd673),
+	notes: hex(0xe8be5a),
 	output: hex(0x40d694),
 	missing: hex(0xf56b6b),
 };
@@ -127,6 +129,8 @@ export const TYPE_COLOR = {
 	POSE: hex(0xf58f42),
 	MOTION: hex(0xc27af5),
 	MESH: hex(0x7adbcc),
+	VIDEO: hex(0x52d6a0),
+	AUDIO: hex(0xf285b8),
 	ANY: hex(0xccd1db),
 };
 export const PRIMITIVE_COLOR = hex(0x949eb3);
@@ -158,11 +162,14 @@ export const FIELD_H = 24;
 export const LABEL_H = 14;
 export const PROMPT_H = 84;
 export const FIELD_GAP = 5;
+export const NOTE_MIN_H = 120;
+export const NOTE_MAX_H = 340;
 
 const COMPACT_CATEGORIES = new Set(['loaders', 'latent']);
 
 export function nodeWidthOf(def) {
 	if (!def) return NODE_W;
+	if (def.category === 'notes') return 392;
 	if (def.inputs?.some((i) => i.multiline)) return 300;
 	if (def.output || COMPACT_CATEGORIES.has(def.category)) return 232;
 	return NODE_W;

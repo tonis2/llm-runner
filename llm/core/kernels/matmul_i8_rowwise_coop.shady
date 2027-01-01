@@ -1,0 +1,169 @@
+// y[seq, out_dim] = scale[row_offset + n] * (x[seq, in_dim] @ W_int8[row_offset .., :]^T)
+// Wave32 cooperative matrix kernel: 128x128 output tile per workgroup, 8 subgroups
+// of 32 threads arranged 4x2 (each subgroup computes 32x64 as 2x4 16x16 tiles).
+// W_int8 is row-major signed int8 (in_dim multiple of 32); exact integer halfs
+// in Bs, half(x) in As, float32 accumulators scaled by per-row weight_scale on store.
+// Dispatch: ceil(seq/128) * ceil(out_dim/128).
+uint w[];
+float scale[];
+float4 x[];
+float y[];
+struct Push @pushconstant { uint out_dim; uint in_dim; uint seq_len; uint row_offset; }
+Push pc;
+shared half As[5120];     // [128 m][40]: 32 k + 8 pad
+shared half Bs[5120];     // [128 n][40]: 32 k + 8 pad
+shared float Cs[2048];    // [8 subgroups][16][16]
+struct ComputeIn { uint3 gid @builtin(workgroup_id); uint3 lid @builtin(local_invocation_id); }
+
+fn void store_b(uint n, uint k, uint word)
+{
+    uint at = n * 40u + k;
+    Bs[at] = half(float(sign_extend8(word & 255u)));
+    Bs[at + 1u] = half(float(sign_extend8((word >> 8u) & 255u)));
+    Bs[at + 2u] = half(float(sign_extend8((word >> 16u) & 255u)));
+    Bs[at + 3u] = half(float(sign_extend8(word >> 24u)));
+}
+
+fn void store_a(uint m, uint k4, float4 v)
+{
+    uint at = m * 40u + k4 * 4u;
+    As[at] = half(v.x);
+    As[at + 1u] = half(v.y);
+    As[at + 2u] = half(v.z);
+    As[at + 3u] = half(v.w);
+}
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1) @subgroup_size(32)
+{
+    uint gi = input.lid.x;
+    uint sg = gi / 32u;
+    uint lane = gi % 32u;
+    uint tiles_n = (pc.out_dim + 127u) / 128u;
+    uint tile_m = input.gid.x / tiles_n;
+    uint tile_n = input.gid.x % tiles_n;
+    uint pos_base = tile_m * 128u;
+    uint row_base = pc.row_offset + tile_n * 128u;
+    uint row_upper = pc.row_offset + pc.out_dim;
+    uint sm = (sg / 2u) * 32u;
+    uint sn = (sg % 2u) * 64u;
+    uint in4 = pc.in_dim / 4u;
+    uint blocks = pc.in_dim / 32u;
+
+    uint a_m = gi / 8u;
+    uint a_k4 = gi % 8u;
+    uint b_n = gi % 128u;
+    uint b_k0 = (gi / 128u) * 16u;
+    uint gn = row_base + b_n;
+    bool b_live = gn < row_upper;
+    uint b_word = (gn * pc.in_dim + b_k0) / 4u;
+
+    float4 ra0 = float4(0.0);
+    float4 ra1 = float4(0.0);
+    float4 ra2 = float4(0.0);
+    float4 ra3 = float4(0.0);
+    uint rw0 = 0u;
+    uint rw1 = 0u;
+    uint rw2 = 0u;
+    uint rw3 = 0u;
+    if (pos_base + a_m + 0u < pc.seq_len) ra0 = x[(pos_base + a_m + 0u) * in4 + a_k4];
+    if (pos_base + a_m + 32u < pc.seq_len) ra1 = x[(pos_base + a_m + 32u) * in4 + a_k4];
+    if (pos_base + a_m + 64u < pc.seq_len) ra2 = x[(pos_base + a_m + 64u) * in4 + a_k4];
+    if (pos_base + a_m + 96u < pc.seq_len) ra3 = x[(pos_base + a_m + 96u) * in4 + a_k4];
+    if (b_live) {
+        rw0 = w[b_word];
+        rw1 = w[b_word + 1u];
+        rw2 = w[b_word + 2u];
+        rw3 = w[b_word + 3u];
+    }
+
+    coopmat<float, 16, 16, subgroup, accumulator> c00;
+    coopmat<float, 16, 16, subgroup, accumulator> c01;
+    coopmat<float, 16, 16, subgroup, accumulator> c02;
+    coopmat<float, 16, 16, subgroup, accumulator> c03;
+    coopmat<float, 16, 16, subgroup, accumulator> c10;
+    coopmat<float, 16, 16, subgroup, accumulator> c11;
+    coopmat<float, 16, 16, subgroup, accumulator> c12;
+    coopmat<float, 16, 16, subgroup, accumulator> c13;
+    coopmat<half, 16, 16, subgroup, a> a0;
+    coopmat<half, 16, 16, subgroup, a> a1;
+    coopmat<half, 16, 16, subgroup, b> b0;
+    coopmat<half, 16, 16, subgroup, b> b1;
+    coopmat<half, 16, 16, subgroup, b> b2;
+    coopmat<half, 16, 16, subgroup, b> b3;
+
+    for (uint i = lane; i < 256u; i += 32u) { Cs[sg * 256u + i] = 0.0; }
+    barrier;
+    coop_load(c00, &Cs[sg * 256u], 16u);
+    coop_load(c01, &Cs[sg * 256u], 16u);
+    coop_load(c02, &Cs[sg * 256u], 16u);
+    coop_load(c03, &Cs[sg * 256u], 16u);
+    coop_load(c10, &Cs[sg * 256u], 16u);
+    coop_load(c11, &Cs[sg * 256u], 16u);
+    coop_load(c12, &Cs[sg * 256u], 16u);
+    coop_load(c13, &Cs[sg * 256u], 16u);
+
+    for (uint t = 0u; t < blocks; t++) {
+        store_a(a_m + 0u, a_k4, ra0);
+        store_a(a_m + 32u, a_k4, ra1);
+        store_a(a_m + 64u, a_k4, ra2);
+        store_a(a_m + 96u, a_k4, ra3);
+        store_b(b_n, b_k0 + 0u, rw0);
+        store_b(b_n, b_k0 + 4u, rw1);
+        store_b(b_n, b_k0 + 8u, rw2);
+        store_b(b_n, b_k0 + 12u, rw3);
+        barrier;
+        if (t + 1u < blocks) {
+            uint next_k4 = (t + 1u) * 8u + a_k4;
+            if (pos_base + a_m + 0u < pc.seq_len) ra0 = x[(pos_base + a_m + 0u) * in4 + next_k4];
+            if (pos_base + a_m + 32u < pc.seq_len) ra1 = x[(pos_base + a_m + 32u) * in4 + next_k4];
+            if (pos_base + a_m + 64u < pc.seq_len) ra2 = x[(pos_base + a_m + 64u) * in4 + next_k4];
+            if (pos_base + a_m + 96u < pc.seq_len) ra3 = x[(pos_base + a_m + 96u) * in4 + next_k4];
+            if (b_live) {
+                uint nw = b_word + (t + 1u) * 8u;
+                rw0 = w[nw];
+                rw1 = w[nw + 1u];
+                rw2 = w[nw + 2u];
+                rw3 = w[nw + 3u];
+            }
+        }
+        for (uint kk = 0u; kk < 32u; kk += 16u) {
+            coop_load(a0, &As[(sm + 0u) * 40u + kk], 40u);
+            coop_load(a1, &As[(sm + 16u) * 40u + kk], 40u);
+            coop_load(b0, &Bs[(sn + 0u) * 40u + kk], 40u, column_major);
+            coop_load(b1, &Bs[(sn + 16u) * 40u + kk], 40u, column_major);
+            coop_load(b2, &Bs[(sn + 32u) * 40u + kk], 40u, column_major);
+            coop_load(b3, &Bs[(sn + 48u) * 40u + kk], 40u, column_major);
+            coop_muladd(a0, b0, c00, c00);
+            coop_muladd(a0, b1, c01, c01);
+            coop_muladd(a0, b2, c02, c02);
+            coop_muladd(a0, b3, c03, c03);
+            coop_muladd(a1, b0, c10, c10);
+            coop_muladd(a1, b1, c11, c11);
+            coop_muladd(a1, b2, c12, c12);
+            coop_muladd(a1, b3, c13, c13);
+        }
+        barrier;
+    }
+
+    uint m0 = pos_base + sm;
+    uint n0 = tile_n * 128u + sn;
+    coop_store(&Cs[sg * 256u], c00, 16u); barrier; flush(sg, lane, m0 + 0u, n0 + 0u); barrier;
+    coop_store(&Cs[sg * 256u], c01, 16u); barrier; flush(sg, lane, m0 + 0u, n0 + 16u); barrier;
+    coop_store(&Cs[sg * 256u], c02, 16u); barrier; flush(sg, lane, m0 + 0u, n0 + 32u); barrier;
+    coop_store(&Cs[sg * 256u], c03, 16u); barrier; flush(sg, lane, m0 + 0u, n0 + 48u); barrier;
+    coop_store(&Cs[sg * 256u], c10, 16u); barrier; flush(sg, lane, m0 + 16u, n0 + 0u); barrier;
+    coop_store(&Cs[sg * 256u], c11, 16u); barrier; flush(sg, lane, m0 + 16u, n0 + 16u); barrier;
+    coop_store(&Cs[sg * 256u], c12, 16u); barrier; flush(sg, lane, m0 + 16u, n0 + 32u); barrier;
+    coop_store(&Cs[sg * 256u], c13, 16u); barrier; flush(sg, lane, m0 + 16u, n0 + 48u); barrier;
+}
+
+fn void flush(uint sg, uint lane, uint m0, uint n0)
+{
+    for (uint i = lane; i < 256u; i += 32u) {
+        uint gm = m0 + i / 16u;
+        uint gn = n0 + i % 16u;
+        if (gm < pc.seq_len && gn < pc.out_dim) {
+            y[gm * pc.out_dim + gn] = Cs[sg * 256u + i] * scale[pc.row_offset + gn];
+        }
+    }
+}

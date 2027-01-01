@@ -8,6 +8,7 @@
 module server::http_test @test;
 
 import grpc::transport;
+import llm::host;
 import server::async;
 import server::http;
 import server::tls_util;
@@ -15,6 +16,8 @@ import std::core::mem;
 import std::core::test;
 import std::io::file;
 import std::io::path;
+import std::net;
+import std::thread;
 
 const String TEST_DIR = "build/test_http_tls";
 const String TEST_CERT = "build/test_http_tls/cert.pem";
@@ -152,4 +155,66 @@ fn void test_http_async_tls_auth_pin_binary_and_health()
 	}
 	test::eq(resp.str_view().starts_with("HTTP/1.1 202 Accepted"), true);
 	test::eq(resp.str_view().contains(`{"id":"1"}`), true);
+}
+
+struct RedirectServerState
+{
+	transport::TcpListener* ln;
+	bool saw_new;
+}
+
+fn void test_http_client_follows_relative_redirect()
+{
+	transport::TcpListener ln = transport::tcp_listen("127.0.0.1", 0, 8)!!;
+	defer ln.close();
+	ushort port = ln.local_port()!!;
+
+	RedirectServerState state = { .ln = &ln };
+	thread::Thread worker;
+	worker.create(fn int(void* arg) {
+		@pool_init(mem, 16 * 1024)
+		{
+			RedirectServerState* s = (RedirectServerState*)arg;
+			char[512] buf;
+			for (int hop = 0; hop < 2; hop++)
+			{
+				Poll[1] p = { { .socket = s.ln.native_fd(), .events = PollSubscribe.ANY_READ } };
+				bool got = false;
+				for (int tries = 0; tries < 40; tries++)
+				{
+					ulong ready = net::poll_ms(&p, 50) ?? 0;
+					if (ready > 0) { got = true; break; }
+				}
+				if (!got) break;
+				if (try cli = s.ln.accept())
+				{
+					sz n = http::transport_read_wait(&cli, &buf, 2000) ?? 0;
+					String req = n > 0 ? (String)buf[:(usz)n] : "";
+					if (hop == 0)
+					{
+						String r1 = "HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+						(void)http::transport_write_all(&cli, (char[])r1, 2000);
+					}
+					else
+					{
+						s.saw_new = req.starts_with("GET /new HTTP/1.1");
+						String r2 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+						(void)http::transport_write_all(&cli, (char[])r2, 2000);
+					}
+					cli.close();
+				}
+			}
+		};
+		return 0;
+	}, &state)!!;
+
+	llm::host::HttpResult res;
+	res.headers.init(mem);
+	defer res.free_with(mem);
+	llm::host::http_fetch_sync(mem, string::tformat("http://127.0.0.1:%d/old", (int)port), &res);
+	(void)worker.join();
+	test::eq(res.ok, true);
+	test::eq(res.status, 200);
+	test::eq(state.saw_new, true);
+	test::eq((String)res.body, "ok");
 }

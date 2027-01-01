@@ -3,6 +3,7 @@
 // quiet 24px FooterBar, and Dialogs.
 
 import { llm } from '/core/llm.js';
+import { DEFAULT_REGISTRY_URL } from '/core/graph/plugins.js';
 import { app, run, cancel, freeMemory, dropImages, safe } from './app.js';
 import { editor } from './fields.js';
 import { allTypes, defOf, isSetting } from './doc.js';
@@ -188,13 +189,48 @@ export class TemplatesPanel extends three.Widget {
 	render() {
 		const inner = Math.max(120, this.width - 20);
 		const q = this.search.trim().toLowerCase();
-		const list = (app.backend?.templates ?? []).filter((t) => !q || t.name.toLowerCase().includes(q));
-		const rows = list.map((t) => new Button(t.name, safe(() => app.actions.openTemplate(t)), {
-			key: `tpl:${t.name}`,
-			size: [inner, 28],
-			textSize: 12,
-			color: THEME.control,
-		}));
+		const all = app.backend?.templates ?? [];
+		const list = all.filter((t) => !q || `${t.title || t.name} ${t.name} ${t.plugin || ''} ${t.description || ''}`.toLowerCase().includes(q));
+		const byPlugin = new Map();
+		for (const t of list) {
+			const group = t.plugin || 'other';
+			if (!byPlugin.has(group)) byPlugin.set(group, []);
+			byPlugin.get(group).push(t);
+		}
+		const children = [];
+		for (const group of [...byPlugin.keys()].sort()) {
+			children.push(new Padding({ insets: [6, 0, 0, 0] },
+				new Label(group.toUpperCase(), { textSize: 10, color: THEME.dim })));
+			for (const t of byPlugin.get(group)) {
+				const missing = Array.isArray(t.missingPlugins) && t.missingPlugins.length > 0;
+				const sub = missing ? `requires: ${t.missingPlugins.join(', ')}` : (t.description || '');
+				children.push(new Column({ gap: 2 },
+					new Button(t.title || t.name, safe(() => {
+						if (missing) app.actions.openPlugins('browse');
+						else app.actions.openTemplate(t);
+					}), {
+						key: `tpl:${t.id || t.name}`,
+						size: [inner, 26],
+						textSize: 12,
+						color: missing ? THEME.active : THEME.control,
+						textColor: missing ? THEME.warning : THEME.text,
+					}),
+					...(sub ? [new Label(sub, { textSize: 10, color: missing ? THEME.warning : THEME.dim })] : []),
+				));
+			}
+		}
+		if (children.length === 0) {
+			if (all.length === 0) {
+				children.push(
+					new Label('No templates yet — install a plugin to get started.', { textSize: 11, color: THEME.dim }),
+					new Button('Browse & Install Plugins', safe(() => app.actions.openPlugins('browse')), {
+						key: 'tplInstallPlugins', size: [inner, 28], textSize: 11, color: THEME.accent,
+					}),
+				);
+			} else {
+				children.push(new Label('No matching templates.', { textSize: 11, color: THEME.dim }));
+			}
+		}
 		return new Padding({ insets: 10 },
 			new Column({ gap: 8 },
 				new Label('Templates', { textSize: 13 }),
@@ -203,7 +239,7 @@ export class TemplatesPanel extends three.Widget {
 					onChange: safe((t) => { this.search = t; }),
 				}),
 				new Scroll({ key: 'tplScroll', size: [inner, Math.max(this.height - 80, 60)] },
-					new Column({ gap: 5 }, ...(rows.length ? rows : [new Label('No matching templates.', { textSize: 11, color: THEME.dim })]))),
+					new Column({ gap: 5 }, ...children)),
 			),
 		);
 	}
@@ -414,7 +450,7 @@ function menuSpec() {
 		{ title: 'File', items: ['New', 'Open…', 'Save', 'Save as…', '-', 'Quit'] },
 		{ title: 'Edit', items: ['Undo', 'Redo', '-', 'Copy', 'Cut', 'Paste', 'Duplicate', 'Delete', '-', 'Select all'] },
 		{ title: 'Graph', items: ['Tidy layout', 'Frame all', 'Group selection', 'Bypass / Mute', 'Toggle Inspector', '-', 'Toggle Minimap', 'Toggle Grid snap'] },
-		{ title: 'Templates', items: templates().map((t) => t.name) },
+		{ title: 'Templates', items: templates().length ? templates().map((t) => `${t.plugin ? `${t.plugin}: ` : ''}${t.title || t.name}`) : ['(no templates — install a plugin)'] },
 		{ title: 'Run', items: ['Run', 'Cancel', '-', 'Add to queue', 'Run queue', 'Stop queue after this item', '-', 'Free memory'] },
 		{ title: 'View', items: app.backend?.isRemote ? ['Nodes', 'Queue', 'History', 'Templates', '-', 'Reconnect', 'Plugins and settings…'] : ['Nodes', 'Queue', 'History', 'Templates', '-', 'Plugins and settings…'] },
 	];
@@ -425,7 +461,11 @@ function onMenu(menu, item) {
 	const label = spec && spec.items[item];
 	const d = app.widgets.dialogs;
 	const c = app.widgets.canvas;
-	if (spec.title === 'Templates') return app.actions.openTemplate(templates()[item]);
+	if (spec.title === 'Templates') {
+		const list = templates();
+		if (!list.length) return app.actions.openPlugins('browse');
+		return app.actions.openTemplate(list[item]);
+	}
 	switch (label) {
 		case 'New': return app.actions.newGraph();
 		case 'Open…': d.openFile = true; return;
@@ -459,14 +499,7 @@ function onMenu(menu, item) {
 		case 'Templates': app.drawerTab = 'templates'; app.widgets.chrome?.relayout(); return;
 		case 'Reconnect': return app.actions.reconnect();
 		case 'Plugins and settings…':
-			d.settingsText = app.backend?.isRemote
-				? (app.backend.serverSettings.preview_vae ?? '')
-				: (app.settings.preview_vae ?? '');
-			d.settingsMatrixCores = app.backend?.isRemote
-				? (app.backend.serverSettings.matrix_cores ?? true)
-				: (app.settings.matrix_cores ?? true);
-			d.plugins = true;
-			return;
+			return app.actions.openPlugins('installed');
 	}
 }
 
@@ -610,16 +643,7 @@ export class Chrome extends three.Widget {
 				new Padding({ insets: [0, 0, 8, 0] },
 					new Column({ gap: 4 },
 						railBtn('vram', 'Free cached models / VRAM', () => freeMemory()),
-						railBtn('settings', 'Plugins and settings…', () => {
-							const d = app.widgets.dialogs;
-							d.settingsText = app.backend?.isRemote
-								? (app.backend.serverSettings.preview_vae ?? '')
-								: (app.settings.preview_vae ?? '');
-							d.settingsMatrixCores = app.backend?.isRemote
-								? (app.backend.serverSettings.matrix_cores ?? true)
-								: (app.settings.matrix_cores ?? true);
-							d.plugins = true;
-						}),
+						railBtn('settings', 'Plugins and settings…', () => app.actions.openPlugins('installed')),
 					)),
 			),
 		);
@@ -695,8 +719,19 @@ export class Dialogs extends three.Widget {
 		this.saveAs = false;
 		this.saveAsText = '';
 		this.plugins = false;
+		this.pluginsTab = 'installed';
 		this.settingsText = '';
 		this.settingsMatrixCores = true;
+		this.settingsRegistry = '';
+		this.settingsModelDir = '';
+		this.registryFilter = '';
+		this.registryPlugins = [];
+		this.registryBaseUrl = '';
+		this.registryResolvedUrl = '';
+		this.registryCoreVersion = 1;
+		this.registryLoading = false;
+		this.registryError = '';
+		this.registryBusy = '';
 		this.pick = null;
 		this.pickDir = '';
 		this.pickMode = 'server';
@@ -744,6 +779,260 @@ export class Dialogs extends three.Widget {
 		this.downloadRemotePath = remotePath;
 		this.downloadLocalText = `output/${base}`;
 		this.downloadOpen = true;
+	}
+
+	async loadRegistry(urlOverride = '') {
+		if (!app.backend?.fetchRegistry) return;
+		this.registryLoading = true;
+		this.registryError = '';
+		this.update();
+		try {
+			const reg = await app.backend.fetchRegistry(urlOverride || this.settingsRegistry.trim());
+			this.registryPlugins = Array.isArray(reg.plugins) ? reg.plugins : [];
+			this.registryBaseUrl = reg.baseUrl || '';
+			this.registryResolvedUrl = reg.url || '';
+			this.registryCoreVersion = reg.coreVersion ?? 1;
+		} catch (e) {
+			this.registryError = e.message || String(e);
+		} finally {
+			this.registryLoading = false;
+			this.update();
+		}
+	}
+
+	async installEntry(entry) {
+		const id = entry.id || entry.name;
+		this.registryBusy = `Installing ${id}…`;
+		this.registryError = '';
+		this.update();
+		try {
+			const res = await app.backend.installPlugin(entry, {
+				baseUrl: this.registryBaseUrl,
+				registryUrl: this.registryResolvedUrl,
+				onProgress: ({ step, total }) => {
+					this.registryBusy = `Installing ${id} (${step}/${total})…`;
+					this.update();
+				},
+			});
+			app.actions.applyPluginUpdate(res);
+			const note = res.needsRestart ? ' (restart to reload updated code)' : '';
+			app.say(`installed ${id} v${entry.version || ''}${note}`);
+		} catch (e) {
+			this.registryError = e.message || String(e);
+			app.say(`could not install ${id}: ${this.registryError}`, true);
+		} finally {
+			this.registryBusy = '';
+			this.update();
+		}
+	}
+
+	async removePlugin(name) {
+		this.registryBusy = `Removing ${name}…`;
+		this.registryError = '';
+		this.update();
+		try {
+			const res = await app.backend.uninstallPlugin(name);
+			app.actions.applyPluginUpdate(res);
+			app.say(`removed plugin ${name}`);
+		} catch (e) {
+			this.registryError = e.message || String(e);
+			app.say(`could not remove ${name}: ${this.registryError}`, true);
+		} finally {
+			this.registryBusy = '';
+			this.update();
+		}
+	}
+
+	renderPluginsBody() {
+		const W = 576;
+		const tabBtn = (id, label) => new Button(label, safe(() => {
+			this.pluginsTab = id;
+			if (id === 'browse' && this.registryPlugins.length === 0 && !this.registryLoading) this.loadRegistry();
+			this.update();
+		}), {
+			key: `pluginTab:${id}`,
+			size: [Math.floor((W - 12) / 3), 26],
+			textSize: 11,
+			color: this.pluginsTab === id ? THEME.accent : THEME.control,
+		});
+
+		const tplCount = new Map();
+		for (const t of app.backend?.templates ?? []) {
+			tplCount.set(t.plugin, (tplCount.get(t.plugin) ?? 0) + 1);
+		}
+		const regMap = new Map(this.registryPlugins.map((e) => [e.id || e.name, e]));
+
+		let content;
+		if (this.pluginsTab === 'browse') {
+			const q = this.registryFilter.trim().toLowerCase();
+			const installedMap = new Map(app.plugins.map((p) => [p.name, p]));
+			const rows = this.registryPlugins
+				.filter((e) => !q || `${e.id || e.name} ${e.description || ''}`.toLowerCase().includes(q))
+				.map((e) => {
+					const id = e.id || e.name;
+					const cur = installedMap.get(id);
+					const tooNew = (e.requires_core ?? 0) > this.registryCoreVersion;
+					const sameVer = cur && cur.version === e.version;
+					const models = Array.isArray(e.models) ? e.models : [];
+					const tpls = Array.isArray(e.templates) ? e.templates : [];
+					const modelSummary = models.length
+						? `Models: ${models.map((m) => `${m.name}${m.size ? ` (${m.size})` : ''}`).join(', ')}`
+						: '';
+					const tplSummary = tpls.length ? `Templates: ${tpls.map((t) => t.title || t.file).join(', ')}` : '';
+					let action;
+					if (tooNew) action = new Label(`needs core v${e.requires_core}`, { textSize: 10, color: THEME.error });
+					else if (cur?.linked) action = new Label('linked (dev)', { textSize: 10, color: THEME.dim });
+					else if (sameVer) action = new Label('installed', { textSize: 10, color: THEME.running });
+					else if (this.registryBusy) action = new Label('busy…', { textSize: 10, color: THEME.dim });
+					else action = new Button(cur ? 'Update' : 'Install', safe(() => this.installEntry(e)), {
+						key: `regInstall:${id}`,
+						size: [74, 24],
+						textSize: 11,
+						color: THEME.accent,
+					});
+					return new Column({ gap: 3 },
+						new Row({ gap: 8, main: 'between', cross: 'center', size: [W - 16, 24] },
+							new Row({ gap: 8, cross: 'center' },
+								new Label(id, { textSize: 12 }),
+								new Label(e.version ? `v${e.version}` : '', { textSize: 10, color: THEME.dim }),
+							),
+							action,
+						),
+						...wrap(e.description || '', W - 24, 10).map((line) => new Label(line, { textSize: 10, color: THEME.dim })),
+						...wrap(tplSummary, W - 24, 10).map((line) => new Label(line, { textSize: 10, color: THEME.text })),
+						...wrap(modelSummary, W - 24, 10).map((line) => new Label(line, { textSize: 10, color: THEME.dim })),
+						new Rect({ size: [W - 16, 1], color: THEME.border }),
+					);
+				});
+
+			content = new Column({ gap: 8 },
+				new Row({ gap: 6, cross: 'center' },
+					new TextField({
+						key: 'regUrlInput',
+						text: this.settingsRegistry,
+						placeholder: DEFAULT_REGISTRY_URL,
+						size: [W - 84, 0],
+						textSize: 11,
+						onChange: (t) => { this.settingsRegistry = t; },
+					}),
+					new Button(this.registryLoading ? '…' : 'Refresh', safe(() => this.loadRegistry()), {
+						key: 'regRefreshBtn', size: [78, 24], textSize: 11,
+					}),
+				),
+				new TextField({
+					key: 'regFilterInput',
+					text: this.registryFilter,
+					placeholder: 'Filter available plugins…',
+					size: [W, 0],
+					textSize: 11,
+					onChange: safe((t) => { this.registryFilter = t; }),
+				}),
+				...(this.registryBusy ? [new Label(this.registryBusy, { textSize: 11, color: THEME.running })] : []),
+				...(this.registryError ? [new Label(this.registryError, { textSize: 11, color: THEME.error })] : []),
+				...(this.registryLoading ? [new Label('Fetching registry…', { textSize: 11, color: THEME.dim })] : []),
+				new Scroll({ key: 'regScroll', size: [W, 260] },
+					new Column({ gap: 8 }, ...(rows.length ? rows : [new Label(this.registryLoading ? '' : 'No plugins found in registry.', { textSize: 11, color: THEME.dim })]))),
+			);
+		} else if (this.pluginsTab === 'settings') {
+			content = new Column({ gap: 8 },
+				new Label('Plugin registry URL', { color: THEME.dim, textSize: 11 }),
+				new TextField({
+					key: 'settingsRegistryField',
+					text: this.settingsRegistry,
+					placeholder: DEFAULT_REGISTRY_URL,
+					size: [W, 0],
+					textSize: 11,
+					onChange: (t) => { this.settingsRegistry = t; },
+				}),
+				...(!app.backend?.isRemote ? [
+					new Label('Default models folder', { color: THEME.dim, textSize: 11 }),
+					new TextField({
+						key: 'settingsModelDirField',
+						text: this.settingsModelDir,
+						placeholder: '(remembers last folder picked)',
+						size: [W, 0],
+						textSize: 11,
+						onChange: (t) => { this.settingsModelDir = t; },
+					}),
+				] : []),
+				new Checkbox('Use matrix cores', !!this.settingsMatrixCores, safe((on) => { this.settingsMatrixCores = on; this.update(); }), { key: 'matrixCores' }),
+				new Label('Step preview decoder (taef1 for Z-Image; empty for none)', { color: THEME.dim, textSize: 11 }),
+				new TextField({ key: 'previewVae', text: this.settingsText, size: [W, 0], textSize: 11, onChange: (t) => { this.settingsText = t; } }),
+				new Row({ gap: 8 },
+					new Button('Save settings', safe(async () => {
+						const vae = this.settingsText.trim();
+						const reg = this.settingsRegistry.trim();
+						const modelDir = this.settingsModelDir.trim();
+						if (app.backend?.isRemote) {
+							await app.backend.saveServerSettings({
+								preview_vae: vae,
+								matrix_cores: !!this.settingsMatrixCores,
+								plugin_registry: reg,
+							});
+							app.say('server settings saved');
+						} else {
+							app.settings.preview_vae = vae || undefined;
+							app.settings.matrix_cores = !!this.settingsMatrixCores;
+							app.settings.plugin_registry = reg || undefined;
+							app.settings.model_dir = modelDir || undefined;
+							app.saveSettings();
+							app.say('settings saved');
+						}
+					}), { key: 'settingsSaveBtn', size: [110, 26], textSize: 11, color: THEME.accent }),
+				),
+			);
+		} else {
+			const rows = app.plugins.map((p) => {
+				const tc = tplCount.get(p.name) ?? 0;
+				const regEntry = regMap.get(p.name);
+				const hasUpdate = regEntry && regEntry.version && regEntry.version !== p.version && !p.linked && !p.core;
+				const badge = p.core ? 'core'
+					: p.error ? 'failed'
+						: p.linked ? 'linked'
+							: p.loaded ? 'loaded'
+								: p.enabled === false ? 'disabled' : '';
+				return new Column({ gap: 2 },
+					new Row({ gap: 8, main: 'between', cross: 'center', size: [W - 16, 24] },
+						new Row({ gap: 8, cross: 'center' },
+							p.core
+								? new Label(p.name, { textSize: 12 })
+								: new Checkbox(p.name, p.enabled !== false, safe((on) => togglePlugin(p, on)), { key: `plugin:${p.name}` }),
+							new Label(p.version ? `v${p.version}` : '', { color: THEME.dim, textSize: 10 }),
+							new Label(badge, { color: p.error ? THEME.error : THEME.dim, textSize: 10 }),
+							...(tc > 0 ? [new Label(`${tc} tpl`, { color: THEME.dim, textSize: 10 })] : []),
+						),
+						new Row({ gap: 6, cross: 'center' },
+							...(hasUpdate ? [new Button('Update', safe(() => this.installEntry(regEntry)), { key: `upd:${p.name}`, size: [64, 22], textSize: 10, color: THEME.accent })] : []),
+							...(!p.core && !p.linked ? [new Button('Remove', safe(() => this.removePlugin(p.name)), { key: `rm:${p.name}`, size: [64, 22], textSize: 10, color: THEME.control })] : []),
+						),
+					),
+					...wrap(p.description || '', W - 24, 10).map((line) => new Label(line, { color: THEME.dim, textSize: 10 })),
+					...(p.error ? [new Label(p.error, { color: THEME.error, textSize: 10 })] : []),
+				);
+			});
+			content = new Column({ gap: 8 },
+				new Label(app.backend?.isRemote
+					? `Server: ${app.backend.url} (enable/disable applies on server restart; install/remove updates live)`
+					: `Plugins in ${llm.root}/plugins/ (enable/disable applies on next start; install/remove updates live)`, { color: THEME.dim, textSize: 10 }),
+				...(this.registryBusy ? [new Label(this.registryBusy, { textSize: 11, color: THEME.running })] : []),
+				...(this.registryError ? [new Label(this.registryError, { textSize: 11, color: THEME.error })] : []),
+				new Scroll({ key: 'installedPluginsScroll', size: [W, 290] },
+					new Column({ gap: 6 }, ...rows)),
+			);
+		}
+
+		return new Column({ gap: 10 },
+			new Row({ gap: 6 },
+				tabBtn('installed', `Installed (${app.plugins.length})`),
+				tabBtn('browse', 'Browse & Download'),
+				tabBtn('settings', 'Settings'),
+			),
+			new Rect({ size: [W, 1], color: THEME.border }),
+			content,
+			new Row({ gap: 8 },
+				new Button('Close', safe(() => { this.plugins = false; }), { key: 'pluginsCloseBtn', size: [80, 26], textSize: 11 }),
+			),
+		);
 	}
 
 	pickFile(node, input) {
@@ -889,46 +1178,10 @@ export class Dialogs extends three.Widget {
 			),
 			new Dialog({
 				key: 'pluginsDialog', title: app.backend?.isRemote ? 'Remote server plugins and settings' : 'Plugins and settings', open: this.plugins,
-				modal: true, closeOutside: true, size: [520, 0],
+				modal: true, closeOutside: true, size: [600, 0],
 				onDismiss: safe(() => { this.plugins = false; }),
 			},
-				new Column({ gap: 8 },
-					new Label(app.backend?.isRemote
-						? `Server: ${app.backend.url} (graphs and known_hosts remain local)`
-						: `Plugins in ${llm.root}/plugins/ (changes apply on the next start)`, { color: THEME.dim, textSize: 11 }),
-					...app.plugins.map((p) => new Column({ gap: 2 },
-						new Row({ gap: 10, cross: 'center' },
-							new Checkbox(p.name, p.enabled !== false, safe((on) => togglePlugin(p, on)), { key: `plugin:${p.name}` }),
-							new Label(p.version ? `v${p.version}` : '', { color: THEME.dim, textSize: 11 }),
-							new Label(p.loaded ? 'loaded' : p.error ? 'failed' : p.enabled === false ? 'disabled' : '', {
-								color: p.error ? THEME.error : THEME.dim, textSize: 11,
-							}),
-						),
-						p.description && new Label(p.description, { color: THEME.dim, textSize: 11 }),
-						p.error && new Label(p.error, { color: THEME.error, textSize: 11 }),
-					)),
-					new Rect({ size: [496, 1], color: THEME.border }),
-					new Checkbox('Use matrix cores', !!this.settingsMatrixCores, safe((on) => { this.settingsMatrixCores = on; this.update(); }), { key: 'matrixCores' }),
-					new Label('Step preview decoder (taef1 for Z-Image; empty for none)', { color: THEME.dim, textSize: 11 }),
-					new TextField({ key: 'previewVae', text: this.settingsText, size: [496, 0], onChange: (t) => { this.settingsText = t; } }),
-					new Row({ gap: 8 },
-						new Button('Close', safe(() => { this.plugins = false; })),
-						new Button('Save', safe(async () => {
-							const vae = this.settingsText.trim();
-							if (app.backend?.isRemote) {
-								await app.backend.saveServerSettings({ preview_vae: vae, matrix_cores: !!this.settingsMatrixCores });
-								this.plugins = false;
-								app.say('server settings saved');
-							} else {
-								app.settings.preview_vae = vae || undefined;
-								app.settings.matrix_cores = !!this.settingsMatrixCores;
-								app.saveSettings();
-								this.plugins = false;
-								app.say('settings saved');
-							}
-						})),
-					),
-				),
+				this.renderPluginsBody(),
 			),
 		];
 		return new Stack({}, ...children);

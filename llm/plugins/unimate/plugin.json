@@ -1,6 +1,11 @@
 {
 	"name": "unimate",
 	"version": "0.1",
+	"requires_core": 1,
 	"description": "UniMate text-to-motion for any skeleton (graph or full-attention model): a rig and a prompt to a 2-second skeletal animation of that rig.",
-	"main": "main.js"
+	"main": "main.js",
+	"templates": [],
+	"models": [
+		{"name": "UniMate checkpoint", "size": "Skeleton-agnostic motion model"}
+	]
 }

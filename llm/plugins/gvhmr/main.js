@@ -1,6 +1,6 @@
 // GVHMR (World-Grounded Human Motion Recovery) as an llm-runner CLI plugin.
 //
-//   llm-runner gvhmr model="/run/media/tonis/extra/AI models/gvhmr" video=clip.mp4 \
+//   llm-runner gvhmr model="models/gvhmr" video=clip.mp4 \
 //       [glb=motion.glb] [bvh=motion.bvh] [output=gvhmr.json] [preview=kp2d.png] \
 //       [static_cam=false] [f_mm=0] [focal=0] [bbox=x1,y1,x2,y2] \
 //       [first=0] [count=0] [stride=1] [fps=0] [postproc=true] [facing=forward] \

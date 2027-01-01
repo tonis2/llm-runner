@@ -21,6 +21,8 @@
 //   MESH          { positions Float32Array [V * 3] (y up), indices Uint32Array
 //                 [F * 3], normals? [V * 3], name?, stats? }  a triangle mesh,
 //                 as a .glb holds it
+//   VIDEO         { width, height, frames, fps, rgb: Uint8Array }  packed RGB24 frames
+//   AUDIO         { sampleRate, channels, samples: Float32Array }  interleaved PCM
 //
 // Primitives are node settings - a widget in the editor, a param in a graph
 // file - and can be wired from another node's output too.
@@ -39,7 +41,7 @@
 // or as an object { type, default, optional, options, kind, min, max, multiline, many }.
 
 export const TYPES = [
-	'IMAGE', 'LATENT', 'CONDITIONING', 'MODEL', 'TEXT_ENCODER', 'VAE', 'LORA', 'REFERENCES', 'POSE', 'MOTION', 'MESH',
+	'IMAGE', 'LATENT', 'CONDITIONING', 'MODEL', 'TEXT_ENCODER', 'VAE', 'LORA', 'REFERENCES', 'POSE', 'MOTION', 'MESH', 'VIDEO', 'AUDIO',
 	'STRING', 'INT', 'FLOAT', 'BOOL', 'ENUM', 'PATH', 'ANY',
 ];
 

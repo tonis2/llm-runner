@@ -52,6 +52,13 @@ export function nodeType(type) {
 
 export function hasNodeType(type) { return nodes.has(type); }
 
+export function unregisterPlugin(pluginName) {
+	for (const [type, d] of [...nodes.entries()]) {
+		if (d.plugin === pluginName) nodes.delete(type);
+	}
+	plugins.delete(pluginName);
+}
+
 // Every node type, without its run(): the catalogue the editor builds from.
 export function catalogue() {
 	const out = {};

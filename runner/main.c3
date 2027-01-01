@@ -81,6 +81,7 @@ fn void usage()
 {
 	io::printn("usage: llm-runner <plugin | script.js> [--config file.json] [key=value ...]");
 	io::printn("       llm-runner run graph.json [node.input=value ...]");
+	io::printn("       llm-runner plugins <list | available | install <name> | remove <name> | link <dir> | unlink <name>> [--registry url]");
 	io::printn("       llm-runner serve [--bind addr] [--port n] [--token secret | --no-auth]");
 	io::printn("                        [--cert cert.pem --key key.pem | --no-tls] [--san host]");
 	io::printn("       llm-runner ui [--ip host[:port]] [--port n] [--token secret]");
@@ -92,6 +93,7 @@ fn void usage()
 fn Options? parse_args(String[] args)
 {
 	Options o = { .bind = "127.0.0.1", .port = 7860, .width = 1600, .height = 1000 };
+	int plugin_args = 0;
 	o.overrides.init(mem, 4);
 	o.sans.init(mem, 2);
 	for (usz i = 1; i < args.len; i++)
@@ -100,6 +102,7 @@ fn Options? parse_args(String[] args)
 		switch
 		{
 			case a == "--plugins" && i + 1 < args.len: o.plugins = args[++i];
+			case a == "--registry" && i + 1 < args.len: o.overrides.push(string::format(mem, "registry=%s", args[++i]));
 			case a == "--config" && i + 1 < args.len: o.config = args[++i];
 			case a == "--server": o.server = true;
 			case a == "--bind" && i + 1 < args.len: o.bind = args[++i]; o.bind_set = true;
@@ -133,6 +136,12 @@ fn Options? parse_args(String[] args)
 			case o.target == "run" && !a.starts_with("-"):
 				o.target = "graph";
 				o.overrides.push(string::format(mem, "graph=%s", a));
+			case o.target == "plugins" && plugin_args == 0 && !a.starts_with("-"):
+				o.overrides.push(string::format(mem, "cmd=%s", a));
+				plugin_args++;
+			case o.target == "plugins" && plugin_args == 1 && !a.starts_with("-"):
+				o.overrides.push(string::format(mem, "arg=%s", a));
+				plugin_args++;
 			default:
 				io::printfn("llm-runner: unexpected argument %s", a);
 				usage();

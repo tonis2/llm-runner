@@ -1,7 +1,15 @@
 {
 	"name": "hi3d",
 	"version": "0.1",
+	"requires_core": 1,
 	"description": "Hi3D v1.0: a picture and a coarse mesh to a finer mesh (.glb) - DINOv2 and CLIP conditioning, a Sparc3D sparse flow on the mesh's voxels, PTv3 decoder and FlexiCubes.",
 	"nodes": "nodes.js",
-	"main": "main.js"
+	"main": "main.js",
+	"templates": [
+		{"file": "templates/hi3d-refine-mesh.json", "title": "Hi3D Refine Mesh", "description": "Refine a coarse GLB mesh from a cutout"},
+		{"file": "templates/pixal3d-hi3d-mesh.json", "title": "Pixal3D + Hi3D Mesh", "description": "Generate coarse mesh then refine", "requires": ["pixal3d", "hi3d"]}
+	],
+	"models": [
+		{"name": "hi3d/ weights folder", "size": "Hi3D v1.0 checkpoints"}
+	]
 }

@@ -20,7 +20,8 @@ const C = three.compute;
 // a safetensors one, numbered here out of GGUF's way.
 export const GGML = {
 	F32: 0, F16: 1, Q4_0: 2, Q4_1: 3, Q5_0: 6, Q5_1: 7, Q8_0: 8, Q8_1: 9,
-	Q2_K: 10, Q3_K: 11, Q4_K: 12, Q5_K: 13, Q6_K: 14, BF16: 30, F8_E4M3: 1000,
+	Q2_K: 10, Q3_K: 11, Q4_K: 12, Q5_K: 13, Q6_K: 14, I8: 24, BF16: 30,
+	F8_E4M3: 1000, U8: 1001,
 };
 export const GGML_NAME = Object.fromEntries(Object.entries(GGML).map(([k, v]) => [v, k]));
 
@@ -57,7 +58,10 @@ export function f32(count, shape = [count], name = '') {
 // Weight types `ops.matmul` has a kernel for, uploaded as they are.
 export const NATIVE_TYPES = new Set([GGML.F32, GGML.Q8_0, GGML.F8_E4M3]);
 
-const SAFETENSORS_TYPE = { F32: GGML.F32, F16: GGML.F16, BF16: GGML.BF16, F8_E4M3: GGML.F8_E4M3 };
+const SAFETENSORS_TYPE = {
+	F32: GGML.F32, F16: GGML.F16, BF16: GGML.BF16,
+	F8_E4M3: GGML.F8_E4M3, I8: GGML.I8, U8: GGML.U8,
+};
 
 // A model file, mapped: its metadata and its tensor table. The bytes stay in the
 // mapping until something is uploaded.
@@ -116,6 +120,8 @@ export class Model {
 		let type;
 		if (as === 'raw') type = this.type(name);
 		else if (as === 'q8') type = GGML.Q8_0;
+		else if (as === 'f16') type = GGML.F16;
+		else if (as === 'nvfp4_scale') type = GGML.F8_E4M3;
 		else type = GGML.F32;
 		let tshape = shape;
 		if (as === 'conv' && shape.length === 4) tshape = shape; // [kw, kh, in, out] fastest-first
@@ -127,10 +133,14 @@ export class Model {
 
 	// Rows of an embedding table, looked up on the host and written into `into`
 	// (a Tensor or ComputeBuffer) from its start as [ids.length, dim] floats.
-	embedRows(name, ids, into) {
+	embedRows(name, ids, into, scaleName = '') {
 		const u32 = ids instanceof Uint32Array ? ids : Uint32Array.from(ids);
 		const buffer = into instanceof Tensor ? into.buffer : into;
-		H.embedRows(this.handle, name, new Uint8Array(u32.buffer, u32.byteOffset, u32.byteLength), buffer._h);
+		if (scaleName) {
+			H.embedRows(this.handle, name, new Uint8Array(u32.buffer, u32.byteOffset, u32.byteLength), buffer._h, scaleName);
+		} else {
+			H.embedRows(this.handle, name, new Uint8Array(u32.buffer, u32.byteOffset, u32.byteLength), buffer._h);
+		}
 	}
 
 	tokenizer() { return new Tokenizer(H.tokenizerOpen(this.handle)); }
@@ -166,6 +176,15 @@ export const video = {
 	info(path) { return H.videoInfo(path); },
 	// Frame k as an image; frames read in order decode one each.
 	frame(path, k) { return H.videoFrame(path, k); },
+	// Encode packed RGB8 frames (+ optional interleaved Float32Array audio) to MP4 bytes.
+	encodeMp4({ width, height, fps = 24, frames, audio = null, sampleRate = 32000, channels = 2 }) {
+		const rgb = frames instanceof Uint8Array ? frames : asBytes(frames);
+		if (audio && audio.length > 0) {
+			const pcm = audio instanceof Uint8Array ? audio : asBytes(audio);
+			return H.videoEncode(width, height, fps, rgb, pcm, sampleRate, channels);
+		}
+		return H.videoEncode(width, height, fps, rgb);
+	},
 };
 
 export const image = {
@@ -220,6 +239,10 @@ export const llm = {
 	path(relative) { return `${this.root}/${relative}`; },
 
 	open(path) { return new Model(path, H.modelOpen(path)); },
+	openTokenizer(vocabPath, mergesPath, configPath = '', extraSpecials = null) {
+		const extraJson = extraSpecials ? (typeof extraSpecials === 'string' ? extraSpecials : JSON.stringify(extraSpecials)) : '';
+		return new Tokenizer(H.tokenizerOpenFiles(vocabPath, mergesPath, configPath, extraJson));
+	},
 
 	// Gaussian noise for a seed — the same numbers the C3 pipelines drew.
 	randomNormal(count, seed) { return H.randomNormal(count, seed); },

@@ -1,0 +1,12 @@
+{
+	"nodes": [
+		{"id": "setup_note", "type": "core.note", "params": {"title": "Setup — Z-Image Turbo Models", "text": "Download these weights and select each file on the loader nodes:\n\n• vae: ae.safetensors (Flux 1 VAE, ~335 MB)\n• text_encoder: Qwen3-4B-Q8_0.gguf (~4.3 GB)\n• dit: z-image-turbo-Q8_0.gguf (~6.5 GB)\n\nOptional: set taef1.safetensors as the step preview decoder in Plugins & Settings for live step previews."}},
+		{"id": "vae", "type": "core.vae", "params": {"path": ""}},
+		{"id": "text_encoder", "type": "core.text_encoder", "params": {"path": ""}},
+		{"id": "prompt", "type": "zimage.text_encode", "params": {"encoder": {"from": "text_encoder.encoder"}, "prompt": "a photo of a cat"}},
+		{"id": "dit", "type": "zimage.load", "params": {"path": ""}},
+		{"id": "sample", "type": "zimage.sample", "params": {"width": 1024, "height": 1024, "steps": 4, "seed": 42, "cfg": 0, "positive": {"from": "prompt.cond"}, "model": {"from": "dit.model"}}},
+		{"id": "decode", "type": "core.vae_decode", "params": {"vae": {"from": "vae.vae"}, "latent": {"from": "sample.latent"}}},
+		{"id": "save", "type": "core.save_image", "params": {"image": {"from": "decode.image"}, "path": "output/zimage-#.png"}}
+	]
+}

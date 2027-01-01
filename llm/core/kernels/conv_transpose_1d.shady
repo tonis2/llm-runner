@@ -1,0 +1,52 @@
+// General 1D transposed convolution over [C, L] (channels-first),
+// PyTorch weight [C_in, C_out/groups, K].
+// Supports groups, fused replicate input padding (`in_pad`), output left trim (`trim_left`),
+// optional bias, and output `scale` (for alias-free UpSample1d .mul_(ratio)).
+// Dispatch: (ceil(out_l / 256), out_c).
+float weight[];
+float bias[];
+float input_[];
+float output[];
+struct Push @pushconstant {
+    uint in_c; uint out_c; uint in_l; uint out_l;
+    uint k; uint stride; uint pad; uint in_pad;
+    uint trim_left; uint groups; uint has_bias; float scale;
+}
+Push pc;
+struct ComputeIn { uint3 gid @builtin(workgroup_id); uint3 lid @builtin(local_invocation_id); }
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint oc = input.gid.y;
+    uint ol = input.gid.x * 256u + input.lid.x;
+    if (oc >= pc.out_c || ol >= pc.out_l) return;
+
+    uint gin = pc.in_c / pc.groups;
+    uint gout = pc.out_c / pc.groups;
+    uint g = oc / gout;
+    uint ic0 = g * gin;
+    uint oc_local = oc % gout;
+    int full_out = int(ol + pc.trim_left);
+    int istride = int(pc.stride);
+    int ipad = int(pc.pad);
+    int padded_in_l = int(pc.in_l + 2u * pc.in_pad);
+    int L = int(pc.in_l);
+    float sum = 0.0;
+
+    for (uint kk = 0u; kk < pc.k; kk++) {
+        int n = full_out + ipad - int(kk);
+        if (n < 0 || (n % istride) != 0) continue;
+        int ih_pad = n / istride;
+        if (ih_pad < 0 || ih_pad >= padded_in_l) continue;
+        int ih = ih_pad - int(pc.in_pad);
+        if (ih < 0) ih = 0;
+        else if (ih >= L) ih = L - 1;
+        uint i_pos = uint(ih);
+        for (uint icl = 0u; icl < gin; icl++) {
+            uint ic = ic0 + icl;
+            sum += input_[ic * pc.in_l + i_pos] * weight[(ic * gout + oc_local) * pc.k + kk];
+        }
+    }
+    if (pc.has_bias != 0u) sum += bias[oc];
+    output[oc * pc.out_l + ol] = sum * pc.scale;
+}

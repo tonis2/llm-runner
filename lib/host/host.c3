@@ -42,13 +42,16 @@ import std::time::clock;
 import std::math;
 import std::math::random;
 import std::encoding::base64;
+import std::hash::sha256;
+
+extern fn CInt host_symlink(ZString target, ZString link_path) @cname("symlink") @feat(!WIN32);
 
 <*
  Which set of host verbs this is. `llm/core/core.json` says which it needs
  (`host`); raise this when a verb is added or changes, so a newer core is
  refused with a reason instead of failing on a missing verb.
 *>
-const int API = 6;
+const int API = 7;
 
 // --- Handle tables ---------------------------------------------------------------
 
@@ -122,6 +125,7 @@ fn void? install(three::JsRuntime* runtime)
 	js.@bind(host, "embedRows", &js_embed_rows, runtime)!;
 
 	js.@bind(host, "tokenizerOpen", &js_tokenizer_open, runtime)!;
+	js.@bind(host, "tokenizerOpenFiles", &js_tokenizer_open_files, runtime)!;
 	js.@bind(host, "tokenize", &js_tokenize, runtime)!;
 	js.@bind(host, "tokenFind", &js_token_find, runtime)!;
 	js.@bind(host, "detokenize", &js_detokenize, runtime)!;
@@ -132,6 +136,7 @@ fn void? install(three::JsRuntime* runtime)
 	js.@bind(host, "imageDecode", &js_image_decode, runtime)!;
 	js.@bind(host, "videoInfo", &js_video_info, runtime)!;
 	js.@bind(host, "videoFrame", &js_video_frame, runtime)!;
+	js.@bind(host, "videoEncode", &js_video_encode, runtime)!;
 	js.@bind(host, "imageSavePng", &js_image_save_png, runtime)!;
 	js.@bind(host, "imageEncodePng", &js_image_encode_png, runtime)!;
 	js.@bind(host, "imageResize", &js_image_resize, runtime)!;
@@ -154,6 +159,12 @@ fn void? install(three::JsRuntime* runtime)
 	js.@bind(host, "httpStart", &js_http_start, runtime)!;
 	js.@bind(host, "httpPoll", &js_http_poll, runtime)!;
 	js.@bind(host, "httpCancel", &js_http_cancel, runtime)!;
+
+	js.@bind(host, "sha256Hex", &js_sha256_hex, runtime)!;
+	js.@bind(host, "removePath", &js_remove_path, runtime)!;
+	js.@bind(host, "renamePath", &js_rename_path, runtime)!;
+	js.@bind(host, "isLink", &js_is_link, runtime)!;
+	js.@bind(host, "linkPath", &js_link_path, runtime)!;
 
 	js.set(js.global(), "__llm", host)!;
 }
@@ -670,6 +681,8 @@ fn TensorBytes? tensor_f32(ModelSlot* slot, String name) @local
 		case "F16": for (usz j = 0; j < n; j++) dst[j] = llm::cpu_f16_to_f32(src + j * 2);
 		case "BF16": for (usz j = 0; j < n; j++) dst[j] = llm::cpu_bf16_to_f32(src + j * 2);
 		case "F8_E4M3": for (usz j = 0; j < n; j++) dst[j] = llm::cpu_fp8e4m3_to_f32(src + j);
+		case "I8": for (usz j = 0; j < n; j++) dst[j] = (float)(ichar)src[j];
+		case "U8": for (usz j = 0; j < n; j++) dst[j] = (float)(char)src[j];
 		default:
 			mem::free(dst);
 			return UNSUPPORTED_TYPE~;
@@ -693,6 +706,53 @@ fn TensorBytes? tensor_bytes(ModelSlot* slot, String name, String mode) @local
 				.elements = tensor_elements(slot, name)! };
 		case "f32":
 			return tensor_f32(slot, name);
+		case "f16":
+			if (!slot.is_gguf)
+			{
+				llm::SafetensorsTensorInfo* info = slot.st.find_tensor(name) ?? NO_SUCH_TENSOR~!;
+				if (info.dtype == "F16")
+				{
+					usz n = tensor_elements(slot, name)!;
+					char* dst = (char*)mem::calloc((sz)(n * 2));
+					mem::copy(dst, slot.st.data_base + (usz)info.data_start, (sz)(n * 2));
+					return { .data = dst, .size = n * 2, .owned = true, .elements = n };
+				}
+			}
+			TensorBytes floats = tensor_f32(slot, name)!;
+			defer floats.free();
+			usz n = floats.elements;
+			char* halfs = (char*)mem::calloc((sz)(n * 2));
+			float* fsrc = (float*)floats.data;
+			for (usz j = 0; j < n; j++) llm::cpu_f32_to_f16(halfs + j * 2, fsrc[j]);
+			return { .data = halfs, .size = n * 2, .owned = true, .elements = n };
+		case "nvfp4_scale":
+			if (slot.is_gguf) return UNSUPPORTED_TYPE~;
+			llm::SafetensorsTensorInfo* info = slot.st.find_tensor(name) ?? NO_SUCH_TENSOR~!;
+			if (info.n_dims != 2 || info.dtype != "F8_E4M3") return UNSUPPORTED_TYPE~;
+			usz rows = (usz)info.shape[0];
+			usz cols = (usz)info.shape[1];
+			usz n_rb = (rows + 127) / 128;
+			usz n_cb = (cols + 3) / 4;
+			usz src_bytes = (usz)(info.data_end - info.data_start);
+			if (src_bytes < n_rb * n_cb * 512) return UNSUPPORTED_TYPE~;
+			char* src = slot.st.data_base + (usz)info.data_start;
+			usz dst_bytes = (rows * cols + 3) & ~(usz)3;
+			char* dst = (char*)mem::calloc((sz)dst_bytes);
+			for (usz r = 0; r < rows; r++)
+			{
+				usz rb = r / 128;
+				usz r_in = r % 128;
+				usz q = r_in / 32;
+				usz lane = r_in % 32;
+				usz row_off = r * cols;
+				for (usz c = 0; c < cols; c++)
+				{
+					usz cb = c / 4;
+					usz c_in = c % 4;
+					dst[row_off + c] = src[((rb * n_cb + cb) * 512) + (lane * 16) + (q * 4) + c_in];
+				}
+			}
+			return { .data = dst, .size = dst_bytes, .owned = true, .elements = rows * cols };
 		case "conv":
 			TensorBytes floats = tensor_f32(slot, name)!;
 			usz c_out; usz c_in; usz kh; usz kw;
@@ -815,35 +875,91 @@ fn js::Value? js_tensor_floats(js::Engine* js, ModelRef model, String name)
 }
 
 <*
- `embedRows(handle, name, ids, buffer)` - look up rows of an embedding table.
+ `embedRows(handle, name, ids, buffer, scaleName?)` - look up rows of an embedding table.
 
- The table stays in the mapped file in its own type; each id's row is
- dequantised on the host and the result, `[ids.length, dim]` floats, is written
- into the buffer behind `buffer` (a `three.compute` buffer handle) from its
- start. `ids` is a Uint32Array's bytes.
+ Supports GGUF tables and safetensors `[vocab, dim]` tables (`F32`, `F16`, `BF16`,
+ or `I8` with optional per-row `F32` scale tensor `scaleName`). `ids` is a
+ Uint32Array's bytes.
 *>
-fn void? js_embed_rows(three::JsRuntime* runtime, ModelRef model, String name, char[] id_bytes, three::StorageRef target)
+fn void? js_embed_rows(three::JsRuntime* runtime, ModelRef model, String name, char[] id_bytes, three::StorageRef target, Opt {String} scale_name_arg)
 {
 	js::Engine* js = runtime.js;
 	ModelSlot* slot = model.slot;
-	if (!slot.is_gguf) return js.fail("embedRows reads a GGUF embedding table")~;
 	three::StorageBuffer* buffer = target.slot.buffer;
-	llm::GGUFTensorInfo*? info = slot.gguf.find_tensor(name);
-	if (catch info) return js.fail("the model has no tensor named %s", name)~;
-	uint dim = (uint)info.shape[0];
 	usz count = id_bytes.len / 4;
 	uint* ids = (uint*)id_bytes.ptr;
+
+	if (slot.is_gguf)
+	{
+		llm::GGUFTensorInfo*? info = slot.gguf.find_tensor(name);
+		if (catch info) return js.fail("the model has no tensor named %s", name)~;
+		uint dim = (uint)info.shape[0];
+		usz total = count * dim;
+		if (total * 4 > buffer.size)
+		{
+			return js.fail("%d rows of %d floats do not fit a buffer of %d bytes", (long)count, dim, (long)buffer.size)~;
+		}
+		float* rows = (float*)mem::calloc((sz)(total * 4));
+		defer mem::free(rows);
+		char* table = slot.gguf.tensor_data_base + (usz)info.offset;
+		for (usz i = 0; i < count; i++)
+		{
+			llm::dequant_embedding_row(table, info, ids[i], rows + i * dim, dim);
+		}
+		if (catch buffer.write(&runtime.renderer.compute, 0, rows, total * 4)) return js.fail("could not upload the embedded rows")~;
+		return;
+	}
+
+	llm::SafetensorsTensorInfo*? info_opt = slot.st.find_tensor(name);
+	if (catch info_opt) return js.fail("the model has no tensor named %s", name)~;
+	llm::SafetensorsTensorInfo* info = info_opt;
+	if (info.n_dims != 2) return js.fail("embedRows expects a 2D safetensors tensor, got %dD for %s", info.n_dims, name)~;
+	usz vocab = (usz)info.shape[0];
+	usz dim = (usz)info.shape[1];
 	usz total = count * dim;
 	if (total * 4 > buffer.size)
 	{
-		return js.fail("%d rows of %d floats do not fit a buffer of %d bytes", (long)count, dim, (long)buffer.size)~;
+		return js.fail("%d rows of %d floats do not fit a buffer of %d bytes", (long)count, (long)dim, (long)buffer.size)~;
 	}
+
+	String scale_name = scale_name_arg.or("");
+	float* scales = null;
+	if (scale_name.len > 0)
+	{
+		llm::SafetensorsTensorInfo*? sc_opt = slot.st.find_tensor(scale_name);
+		if (catch sc_opt) return js.fail("the model has no scale tensor named %s", scale_name)~;
+		llm::SafetensorsTensorInfo* sc_info = sc_opt;
+		if (sc_info.dtype != "F32") return js.fail("embedRows scale tensor %s must be F32", scale_name)~;
+		usz sc_bytes = (usz)(sc_info.data_end - sc_info.data_start);
+		if (sc_bytes / 4 < vocab) return js.fail("embedRows scale tensor %s has fewer than %d entries", scale_name, (long)vocab)~;
+		scales = (float*)(slot.st.data_base + (usz)sc_info.data_start);
+	}
+
 	float* rows = (float*)mem::calloc((sz)(total * 4));
 	defer mem::free(rows);
-	char* table = slot.gguf.tensor_data_base + (usz)info.offset;
+	char* table = slot.st.data_base + (usz)info.data_start;
 	for (usz i = 0; i < count; i++)
 	{
-		llm::dequant_embedding_row(table, info, ids[i], rows + i * dim, dim);
+		usz id = (usz)ids[i];
+		if (id >= vocab) return js.fail("embedRows: token id %d out of range [0, %d)", (long)id, (long)vocab)~;
+		float* dst = rows + i * dim;
+		switch (info.dtype)
+		{
+			case "F32":
+				mem::copy(dst, table + id * dim * 4, (sz)(dim * 4));
+			case "F16":
+				char* src = table + id * dim * 2;
+				for (usz j = 0; j < dim; j++) dst[j] = llm::cpu_f16_to_f32(src + j * 2);
+			case "BF16":
+				char* src = table + id * dim * 2;
+				for (usz j = 0; j < dim; j++) dst[j] = llm::cpu_bf16_to_f32(src + j * 2);
+			case "I8":
+				char* src = table + id * dim;
+				float sc = scales != null ? scales[id] : 1.0f;
+				for (usz j = 0; j < dim; j++) dst[j] = (float)(ichar)src[j] * sc;
+			default:
+				return js.fail("embedRows: unsupported safetensors dtype %s for %s", info.dtype, name)~;
+		}
 	}
 	if (catch buffer.write(&runtime.renderer.compute, 0, rows, total * 4)) return js.fail("could not upload the embedded rows")~;
 }
@@ -868,6 +984,25 @@ fn OpenedTokenizer? js_tokenizer_open(js::Engine* js, ModelRef model)
 	if (!slot.is_gguf) return js.fail("a tokenizer is read out of a GGUF file's metadata")~;
 	llm::Tokenizer? tok = llm::load_tokenizer(&slot.gguf);
 	if (catch err = tok) return js.fail("this model carries no tokenizer this can read (%s)", err)~;
+	tokenizers.push({ .live = true, .tok = tok });
+	int index = (int)tokenizers.len() - 1;
+	return { index, tok.vocab_size, tok.bos_id, tok.eos_id, tok.pad_id };
+}
+
+fn OpenedTokenizer? js_tokenizer_open_files(
+	js::Engine* js,
+	String vocab_path,
+	String merges_path,
+	Opt {String} config_path_arg,
+	Opt {String} extra_specials_arg
+)
+{
+	llm::Tokenizer? tok = llm::load_tokenizer_files(
+		vocab_path,
+		merges_path,
+		config_path_arg.or(""),
+		extra_specials_arg.or(""));
+	if (catch err = tok) return js.fail("could not load tokenizer from %s (%s)", vocab_path, err)~;
 	tokenizers.push({ .live = true, .tok = tok });
 	int index = (int)tokenizers.len() - 1;
 	return { index, tok.vocab_size, tok.bos_id, tok.eos_id, tok.pad_id };
@@ -1010,6 +1145,30 @@ fn js::Value? js_video_frame(three::JsRuntime* runtime, String path, int k)
 	return image_value(js, &img);
 }
 
+fn js::Value? js_video_encode(
+	js::Engine* js,
+	double width_number,
+	double height_number,
+	double fps_number,
+	char[] rgb_bytes,
+	Opt {char[]} audio_arg,
+	Opt {double} sample_rate_arg,
+	Opt {double} channels_arg
+)
+{
+	uint width = parse_dim(js, width_number, "videoEncode width")!;
+	uint height = parse_dim(js, height_number, "videoEncode height")!;
+	if (width < 2 || height < 2) return js.fail("videoEncode: width and height must be >= 2")~;
+	if (!math::is_finite(fps_number) || fps_number <= 0.0) return js.fail("videoEncode: fps must be > 0")~;
+	char[] audio = audio_arg.or({});
+	uint sample_rate = (uint)sample_rate_arg.or(32000.0);
+	uint channels = (uint)channels_arg.or(2.0);
+	char[]? mp4 = encode_video_mp4(width, height, (float)fps_number, rgb_bytes, audio, sample_rate, channels);
+	if (catch err = mp4) return js.fail("videoEncode failed (%s)", err)~;
+	defer mem::free(mp4);
+	return byte_array(js, mp4);
+}
+
 fn js::Value? js_image_decode(js::Engine* js, char[] data)
 {
 	image::Image? img = llm::load_image_from_bytes(data);
@@ -1117,4 +1276,92 @@ fn js::Value? js_tensor_to_image(js::Engine* js, char[] bytes, double width_numb
 	if (catch err = img) return js.fail("could not convert to an image (%s)", err)~;
 	defer drop_image(&img);
 	return image_value(js, &img);
+}
+
+fn bool safe_plugin_path(String p) @local
+{
+	if (p.len == 0 || p == "/" || p == "." || p == "..") return false;
+	String[] parts = p.tsplit("/");
+	foreach (part : parts)
+	{
+		if (part == "..") return false;
+	}
+	return true;
+}
+
+<*
+ `sha256Hex(bytes)` - lowercase 64-character SHA-256 hex digest of `bytes`.
+*>
+fn String js_sha256_hex(char[] data)
+{
+	char[32] digest = sha256::hash(data);
+	const char[] HEX = "0123456789abcdef";
+	char[64] out;
+	foreach (i, b : digest)
+	{
+		out[i * 2] = HEX[(b >> 4) & 0xf];
+		out[i * 2 + 1] = HEX[b & 0xf];
+	}
+	return ((String)out[..]).tcopy();
+}
+
+<*
+ `removePath(path)` - delete a file, symlink, or directory tree (refuses empty, root, or `..` segments).
+*>
+fn bool? js_remove_path(js::Engine* js, String p)
+{
+	if (!safe_plugin_path(p)) return js.fail("refusing to remove unsafe path '%s'", p)~;
+	if (path::is_link((path::Path)p) || file::is_file(p))
+	{
+		if (catch err = file::delete(p)) return js.fail("could not remove %s: %s", p, err)~;
+		return true;
+	}
+	if (file::is_dir(p))
+	{
+		if (catch err = path::rmtree((path::Path)p)) return js.fail("could not remove directory %s: %s", p, err)~;
+		return true;
+	}
+	return true;
+}
+
+<*
+ `renamePath(oldPath, newPath)` - rename or atomically move a file or directory (refuses empty or `..` segments).
+*>
+fn bool? js_rename_path(js::Engine* js, String old_path, String new_path)
+{
+	if (!safe_plugin_path(old_path) || !safe_plugin_path(new_path))
+	{
+		return js.fail("refusing to rename unsafe path '%s' -> '%s'", old_path, new_path)~;
+	}
+	if (libc::rename(old_path.zstr_tcopy(), new_path.zstr_tcopy()) != 0)
+	{
+		return js.fail("could not rename %s -> %s", old_path, new_path)~;
+	}
+	return true;
+}
+
+<*
+ `isLink(path)` - true when `path` is a symlink.
+*>
+fn bool js_is_link(String p) => p.len > 0 && path::is_link((path::Path)p);
+
+<*
+ `linkPath(target, linkPath)` - create a symlink pointing at absolute `target`.
+*>
+fn bool? js_link_path(js::Engine* js, String target, String link_path)
+{
+	if (!safe_plugin_path(target) || !safe_plugin_path(link_path))
+	{
+		return js.fail("refusing to link unsafe path '%s' -> '%s'", target, link_path)~;
+	}
+	$if env::WIN32:
+		return false;
+	$else
+		path::Path abs = target.to_absolute_path(tmem) ?? (path::Path)target;
+		if (host_symlink(((String)abs).zstr_tcopy(), link_path.zstr_tcopy()) != 0)
+		{
+			return js.fail("could not symlink %s -> %s", link_path, (String)abs)~;
+		}
+		return true;
+	$endif
 }

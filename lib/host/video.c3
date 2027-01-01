@@ -11,12 +11,15 @@ import image;
 import image::mp4;
 import std::io::file;
 import std::math;
+import std::os::posix;
 import std::os::process;
 
 <* Maximum accepted image or video dimension passed across the host boundary. *>
 const uint MAX_IMAGE_DIM = 32768;
 
-excuse VIDEO_NOT_FOUND, VIDEO_FFMPEG_MISSING, VIDEO_PROBE_FAILED, VIDEO_DECODE_FAILED;
+excuse VIDEO_NOT_FOUND, VIDEO_FFMPEG_MISSING, VIDEO_PROBE_FAILED, VIDEO_DECODE_FAILED, VIDEO_ENCODE_FAILED;
+
+ulong encode_temp_seq @local;
 
 <* Active backend for an open `VideoSession`. *>
 enum VideoKind
@@ -418,4 +421,135 @@ fn image::Image? VideoSession.frame(&self, usz k)
 		self.last_frame++;
 	}
 	return self.copy_frame_buf();
+}
+
+<*
+ Encode packed RGB8 frames (and optional interleaved float32 LE audio) into an
+ H.264/AAC MP4 byte buffer via `ffmpeg`.
+
+ @param width : "Frame width in pixels (2..MAX_IMAGE_DIM)"
+ @param height : "Frame height in pixels (2..MAX_IMAGE_DIM)"
+ @param fps : "Output frame rate (> 0)"
+ @param [in] rgb_frames : "Packed RGB8 frames, size divisible by width * height * 3"
+ @param [in] audio_f32 : "Optional interleaved little-endian float32 PCM samples"
+ @param sample_rate : "Audio sample rate in Hz"
+ @param audio_channels : "Audio channel count"
+ @require width >= 2 && width <= MAX_IMAGE_DIM : "Invalid video width"
+ @require height >= 2 && height <= MAX_IMAGE_DIM : "Invalid video height"
+ @require fps > 0.0f : "Invalid fps"
+
+ @return "Owned MP4 bytes on `mem`; release with `mem::free`"
+ @return? VIDEO_FFMPEG_MISSING, VIDEO_ENCODE_FAILED
+*>
+fn char[]? encode_video_mp4(
+	uint width,
+	uint height,
+	float fps,
+	char[] rgb_frames,
+	char[] audio_f32 = {},
+	uint sample_rate = 32000,
+	uint audio_channels = 2
+) => @pool()
+{
+	usz frame_bytes = (usz)width * (usz)height * 3;
+	if (frame_bytes == 0 || rgb_frames.len == 0 || (rgb_frames.len % frame_bytes) != 0)
+	{
+		return VIDEO_ENCODE_FAILED~;
+	}
+	bool has_audio = audio_f32.len > 0;
+	if (has_audio && (sample_rate == 0 || audio_channels == 0 || (audio_f32.len % ((usz)audio_channels * 4)) != 0))
+	{
+		return VIDEO_ENCODE_FAILED~;
+	}
+
+	ulong seq = ++encode_temp_seq;
+	int pid = 0;
+	$if env::POSIX:
+		pid = (int)posix::getpid();
+	$endif
+	String tmp_mp4 = string::tformat("/tmp/llm_encode_%d_%d.mp4", pid, seq);
+	String tmp_audio = string::tformat("/tmp/llm_audio_%d_%d.raw", pid, seq);
+	defer (void)file::delete(tmp_mp4);
+	defer if (has_audio) (void)file::delete(tmp_audio);
+
+	if (has_audio)
+	{
+		if (catch file::save(tmp_audio, audio_f32)) return VIDEO_ENCODE_FAILED~;
+	}
+
+	String size_arg = string::tformat("%dx%d", width, height);
+	String fps_arg = string::tformat("%.6f", (double)fps);
+	String sr_arg = string::tformat("%d", sample_rate);
+	String ch_arg = string::tformat("%d", audio_channels);
+
+	process::Process? spawned;
+	if (has_audio)
+	{
+		String[*] argv = {
+			"ffmpeg", "-y", "-nostdin", "-v", "error",
+			"-f", "rawvideo", "-pix_fmt", "rgb24", "-s", size_arg, "-r", fps_arg, "-i", "-",
+			"-f", "f32le", "-ar", sr_arg, "-ac", ch_arg, "-i", tmp_audio,
+			"-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "fast",
+			"-c:a", "aac", "-b:a", "192k",
+			"-movflags", "+faststart", tmp_mp4,
+		};
+		spawned = process::spawn(
+			&argv,
+			options: INHERIT_ENV | NO_WINDOW,
+			in: process::CAPTURE,
+			out: process::CAPTURE,
+			err: process::INHERIT,
+		);
+	}
+	else
+	{
+		String[*] argv = {
+			"ffmpeg", "-y", "-nostdin", "-v", "error",
+			"-f", "rawvideo", "-pix_fmt", "rgb24", "-s", size_arg, "-r", fps_arg, "-i", "-",
+			"-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "fast",
+			"-movflags", "+faststart", tmp_mp4,
+		};
+		spawned = process::spawn(
+			&argv,
+			options: INHERIT_ENV | NO_WINDOW,
+			in: process::CAPTURE,
+			out: process::CAPTURE,
+			err: process::INHERIT,
+		);
+	}
+	if (catch err = spawned)
+	{
+		if (err == process::FAILED_TO_START_PROCESS) return VIDEO_FFMPEG_MISSING~;
+		return VIDEO_ENCODE_FAILED~;
+	}
+	process::Process proc = spawned;
+	defer proc.destroy();
+
+	usz off = 0;
+	while (off < rgb_frames.len)
+	{
+		usz chunk = rgb_frames.len - off;
+		if (chunk > 4 * 1024 * 1024) chunk = 4 * 1024 * 1024;
+		sz? wrote = proc.write_stdin(rgb_frames[off:chunk]);
+		if (catch wrote)
+		{
+			(void)proc.terminate();
+			(void)proc.join();
+			return VIDEO_ENCODE_FAILED~;
+		}
+		if (wrote <= 0)
+		{
+			(void)proc.terminate();
+			(void)proc.join();
+			return VIDEO_ENCODE_FAILED~;
+		}
+		off += (usz)wrote;
+	}
+	CInt? code = proc.join();
+	if (catch code) return VIDEO_ENCODE_FAILED~;
+	if (code != 0) return VIDEO_ENCODE_FAILED~;
+
+	char[]? mp4_bytes = file::load(mem, tmp_mp4);
+	if (catch mp4_bytes) return VIDEO_ENCODE_FAILED~;
+	return mp4_bytes;
 }

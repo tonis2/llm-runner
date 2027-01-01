@@ -16,12 +16,32 @@ import { llm } from './llm.js';
 const C = three.compute;
 const sources = new Map();
 const kernels = new Map();
+const extraKernelDirs = [];
 let common = null;
+
+export function registerKernelDir(dir) {
+	if (!dir || extraKernelDirs.includes(dir)) return;
+	extraKernelDirs.push(dir);
+}
 
 function source(name) {
 	let text = sources.get(name);
 	if (text === undefined) {
-		text = llm.readText(llm.path(`core/kernels/${name}.shady`));
+		const corePath = llm.path(`core/kernels/${name}.shady`);
+		if (llm.exists(corePath)) {
+			text = llm.readText(corePath);
+		} else {
+			for (const dir of extraKernelDirs) {
+				const candidate = `${dir}/${name}.shady`;
+				if (llm.exists(candidate)) {
+					text = llm.readText(candidate);
+					break;
+				}
+			}
+			if (text === undefined) {
+				text = llm.readText(corePath);
+			}
+		}
 		sources.set(name, text);
 	}
 	return text;

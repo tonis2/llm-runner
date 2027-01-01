@@ -1,7 +1,15 @@
 {
 	"name": "lato2",
 	"version": "0.1",
+	"requires_core": 1,
 	"description": "LATO.2: an RGBA cutout to a 3D triangle mesh (.glb) - TRELLIS sparse structure, vertex flow, topology flow.",
 	"nodes": "nodes.js",
-	"main": "main.js"
+	"main": "main.js",
+	"templates": [
+		{"file": "templates/lato2-image-to-mesh.json", "title": "LATO.2 Image-to-Mesh", "description": "RGBA cutout to low-poly GLB mesh"},
+		{"file": "templates/qwenimage-to-mesh.json", "title": "Qwen-Image to Mesh", "description": "Generate cutout then convert to GLB", "requires": ["qwenimage", "lato2"]}
+	],
+	"models": [
+		{"name": "lato2/ weights folder", "size": "TRELLIS + LATO.2 checkpoints"}
+	]
 }

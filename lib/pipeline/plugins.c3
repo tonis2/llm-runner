@@ -366,7 +366,7 @@ fn String? link_plugin(String root, String folder)
 {
 	String source = trimmed_root(folder);
 	if (!file::exists(string::tformat("%s/plugin.json", source))) return NOT_A_PLUGIN~;
-	if (!file::exists(string::tformat("%s/main.js", source))) return NOT_A_PLUGIN~;
+	if (!file::exists(string::tformat("%s/main.js", source)) && !file::exists(string::tformat("%s/nodes.js", source))) return NOT_A_PLUGIN~;
 	usz cut = source.len;
 	while (cut > 0 && source[cut - 1] != '/') cut--;
 	String name = source[cut..];

@@ -17,8 +17,12 @@ import { dispatch, dispatchCount, pc, groups, flashDefines, submit } from './gpu
 // layout), unless a plugin turns it off with `useMatrixCores(false)`.
 const L = three.compute.limits;
 let matrixCores = L.cooperativeMatrix && L.subgroupSize === 64;
-export function useMatrixCores(on) { matrixCores = on && L.cooperativeMatrix && L.subgroupSize === 64; }
-export function matrixCoresOn() { return matrixCores; }
+let coopWave32 = L.cooperativeMatrix;
+export function useMatrixCores(on) {
+	matrixCores = on && L.cooperativeMatrix && L.subgroupSize === 64;
+	coopWave32 = on && L.cooperativeMatrix;
+}
+export function matrixCoresOn() { return matrixCores || coopWave32; }
 
 // y[seq, out] = x[seq, in] @ W[rowOffset .. rowOffset + out, :]^T
 //
@@ -181,8 +185,7 @@ export function transposeChannelSpatial(x, y, channels, spatial, direction) {
 
 // Q, K, V [heads, seq, hd] -> out [seq, heads * hd], non-causal.
 export function flashAttention(q, k, v, out, heads, seq, hd = 128) {
-	if (matrixCores && hd === 128) {
-		// The split kernel with no prefix.
+	if (coopWave32 && hd === 128 && (L.maxSharedMemory ?? 0) >= 64000) {
 		flashAttentionSplit(q, null, null, k, v, out, heads, seq, 0, seq);
 		return;
 	}
@@ -488,4 +491,119 @@ export function childNeighbours(parentTable, kids, codes, table, children) {
 export function floodInit(outside, g, words) { dispatch('flood_init', [outside], [groups(g * g * words, 256)], pc('uu', g, words)); }
 export function floodSweep(shell, outside, changed, g, words, axis, dir) {
 	dispatch('flood_sweep', [shell, outside, changed], [groups(axis === 2 ? g * g : g * words, 64)], pc('uuuu', g, words, axis, dir));
+}
+
+// ---- MiniMax H3 / NVFP4 / ConvRot / Audio VAE ops
+
+// Online regular Hadamard rotation (group_size = 256): y = x @ H_256.
+// Safe in-place when y === x.
+export function convrot256(x, y, totalGroups) {
+	dispatch('convrot_256', [x, y], [totalGroups], pc('u', totalGroups));
+}
+
+// y[seq, out] = scale[rowOffset + n] * (x[seq, inDim] @ W_i8[rowOffset .., :]^T)
+export function matmulInt8Rowwise(w, scale, x, y, out, inDim, seq, rowOffset = 0, independent = false, exact = false) {
+	const push = pc('uuuu', out, inDim, seq, rowOffset);
+	if (coopWave32 && !exact && seq >= 16 && inDim % 32 === 0) {
+		dispatch('matmul_i8_rowwise_coop', [w, scale, x, y], [groups(seq, 128) * groups(out, 128)], push, independent);
+	} else {
+		dispatch('matmul_i8_rowwise', [w, scale, x, y], [groups(seq, 32) * groups(out, 32)], push, independent);
+	}
+}
+
+// NVFP4 matmul with optional AWQ pre_quant_scale:
+// y[seq, out] = scale2 * ((x * pqs) @ (fp4(w) * f8(ws))^T)
+export function matmulNvfp4(w, ws, scale2, pqs, x, y, out, inDim, seq, rowOffset = 0, independent = false) {
+	const push = pc('uuuufu', out, inDim, seq, rowOffset, scale2, pqs ? 1 : 0);
+	dispatch('matmul_nvfp4', [w, ws, pqs ?? x, x, y], [groups(seq, 32) * groups(out, 32)], push, independent);
+}
+
+// Partial split-half RoPE in place on [tokens, heads * headDim].
+export function ropePartial(x, cos, sin, headDim, rotDim, heads, tokens, independent = false) {
+	dispatch('rope_partial', [x, cos, sin], [groups(tokens * heads * (rotDim / 2), 128)],
+		pc('uuuu', headDim, rotDim, heads, tokens), independent);
+}
+
+// Segment-aware AdaLN modulate: out[segStart .. +segLen] = src * (1 + mod[scaleOff]) + mod[shiftOff]
+export function adalnSegModulate(src, mod, out, segStart, segLen, dim, shiftOff, scaleOff) {
+	if (segLen <= 0) return;
+	dispatch('adaln_seg', [src, mod, out], [groups(segLen * dim, 256)],
+		pc('uuuuuu', segStart, segLen, dim, shiftOff, scaleOff, 0));
+}
+
+// Segment-aware gated residual: out[segStart .. +segLen] += src * mod[gateOff]
+export function adalnSegGate(src, mod, out, segStart, segLen, dim, gateOff) {
+	if (segLen <= 0) return;
+	dispatch('adaln_seg', [src, mod, out], [groups(segLen * dim, 256)],
+		pc('uuuuuu', segStart, segLen, dim, gateOff, 0, 1));
+}
+
+// General 1D convolution over [C, L]. `opts`: { stride, dilation, padLeft, padRight, padMode, groups }.
+export function conv1d(conv, x, y, inL, opts = {}) {
+	const stride = opts.stride ?? 1;
+	const dilation = opts.dilation ?? 1;
+	const padLeft = opts.padLeft ?? 0;
+	const padRight = opts.padRight ?? padLeft;
+	const padMode = opts.padMode === 'replicate' ? 1 : 0;
+	const groups_ = opts.groups ?? 1;
+	const outL = Math.floor((inL + padLeft + padRight - dilation * (conv.k - 1) - 1) / stride) + 1;
+	const bias = conv.bias ?? conv.weight;
+	dispatch('conv1d', [conv.weight, bias, x, y], [groups(outL, 256), conv.outC],
+		pc('uuuuuuuuuuu', conv.inC, conv.outC, inL, outL, conv.k, stride, dilation, padLeft, padMode, groups_, conv.bias ? 1 : 0));
+	return outL;
+}
+
+// General 1D transposed convolution over [C, L]. `opts`: { stride, pad, inPad, trimLeft, outL, groups, scale }.
+export function convTranspose1d(conv, x, y, inL, opts = {}) {
+	const stride = opts.stride ?? 1;
+	const pad = opts.pad ?? 0;
+	const inPad = opts.inPad ?? 0;
+	const trimLeft = opts.trimLeft ?? 0;
+	const groups_ = opts.groups ?? 1;
+	const scale_ = opts.scale ?? 1.0;
+	const fullL = (inL + 2 * inPad - 1) * stride - 2 * pad + conv.k;
+	const outL = opts.outL ?? (fullL - trimLeft);
+	const bias = conv.bias ?? conv.weight;
+	dispatch('conv_transpose_1d', [conv.weight, bias, x, y], [groups(outL, 256), conv.outC],
+		pc('uuuuuuuuuuuf', conv.inC, conv.outC, inL, outL, conv.k, stride, pad, inPad, trimLeft, groups_, conv.bias ? 1 : 0, scale_));
+	return outL;
+}
+
+// Snake / SnakeBeta activation in place on [channels, length].
+export function snakeBeta(x, alpha, beta, channels, length, isLog = true) {
+	dispatch('snake_beta', [x, alpha, beta ?? alpha], [groups(channels * length, 256)],
+		pc('uuu', channels, length, isLog ? 1 : 0));
+}
+
+// F16 matmul with optional rowOffset, scale, accumulate, and F32 bias.
+// Uses wave32 cooperative matrix cores when available, exact 1D kernel otherwise.
+export function matmulF16(w, x, y, out, inDim, seq, opts = {}) {
+	const rowOffset = opts.rowOffset ?? 0;
+	const scale_ = opts.scale ?? 1.0;
+	const accumulate = opts.accumulate ? 1 : 0;
+	const bias = opts.bias ?? null;
+	const exact = !!opts.exact;
+	const independent = !!opts.independent && !bias;
+	if (coopWave32 && !exact && seq >= 16 && inDim % 32 === 0) {
+		dispatch('matmul_f16_coop_w32', [w, x, y], [groups(seq, 128) * groups(out, 128)],
+			pc('uuuufu', out, inDim, seq, rowOffset, scale_, accumulate), independent);
+		if (bias) biasAdd(y, bias, seq * out, out);
+	} else {
+		dispatch('matmul_f16_bias', [w, bias ?? y, x, y], [groups(seq * out, 256)],
+			pc('uuuufuu', out, inDim, seq, rowOffset, scale_, accumulate, bias ? 1 : 0), independent);
+	}
+}
+
+// 2D reflect padding on NCHW [c, h, w] -> [c, h + pt + pb, w + pl + pr].
+export function padReflect2d(x, y, c, h, w, pt, pb, pl, pr) {
+	const outH = h + pt + pb;
+	const outW = w + pl + pr;
+	dispatch('pad_reflect_2d', [x, y], [groups(c * outH * outW, 256)],
+		pc('uuuuuuu', c, h, w, pt, pb, pl, pr));
+}
+
+// Deinterleave [seq, heads, 3, hd] into separate q, k, v [seq, heads, hd].
+export function deinterleaveQkv(qkv, q, k, v, seq, heads, hd) {
+	dispatch('deinterleave_qkv', [qkv, q, k, v], [groups(seq * heads * hd, 256)],
+		pc('uuu', seq, heads, hd));
 }

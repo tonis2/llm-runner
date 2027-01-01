@@ -1,0 +1,7 @@
+{
+	"nodes": [
+		{"id": "setup_note", "type": "core.note", "params": {"title": "Setup — LATO.2 Image-to-Mesh", "text": "Prepare the LATO.2 weights folder and select it on mesh.weights:\n\n• mesh.weights: folder containing LATO.2 / TRELLIS sparse structure, vertex flow, and topology flow weights\n• input: RGBA cutout PNG (transparent background works best)\n\nOutput writes to output/lato2-#.glb."}},
+		{"id": "input", "type": "core.load_image", "params": {"path": ""}},
+		{"id": "mesh", "type": "lato2.image_to_mesh", "params": {"image": {"from": "input.image"}, "weights": "", "path": "output/lato2-#.glb", "seed": 42, "vertices": 2000}}
+	]
+}

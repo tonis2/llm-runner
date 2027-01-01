@@ -3,7 +3,7 @@
 import { llm, image } from '/core/llm.js';
 import { Cancelled } from '/core/graph/executor.js';
 import { writeSettings } from '/core/graph/plugins.js';
-import { Doc, defOf } from './doc.js';
+import { Doc, defOf, isWired } from './doc.js';
 import { LocalBackend } from './backend.js';
 import { DEFAULT_DRAWER_W, DEFAULT_INSPECTOR_W } from './theme.js';
 
@@ -117,9 +117,63 @@ export function dropImages() {
 	app.images = {};
 }
 
+export function findMissingRequiredPath(graph, targets = null) {
+	const list = Array.isArray(graph?.nodes) ? graph.nodes : [];
+	const byId = new Map(list.map((n) => [n.id, n]));
+	const roots = targets && targets.length
+		? targets.map((id) => byId.get(id)).filter(Boolean)
+		: list.filter((n) => !n.muted && n.type !== 'core.note' && defOf(n.type).output);
+	const seen = new Set();
+	const visit = (n) => {
+		if (!n || seen.has(n.id) || n.muted || n.type === 'core.note') return null;
+		seen.add(n.id);
+		const def = defOf(n.type);
+		const params = n.params ?? {};
+		for (const input of def.inputs ?? []) {
+			const v = params[input.name];
+			if (v && typeof v === 'object' && !Array.isArray(v) && typeof v.from === 'string') {
+				const dot = v.from.lastIndexOf('.');
+				if (dot > 0) {
+					const hit = visit(byId.get(v.from.slice(0, dot)));
+					if (hit) return hit;
+				}
+			} else if (Array.isArray(v)) {
+				for (const item of v) {
+					if (item && typeof item.from === 'string') {
+						const dot = item.from.lastIndexOf('.');
+						if (dot > 0) {
+							const hit = visit(byId.get(item.from.slice(0, dot)));
+							if (hit) return hit;
+						}
+					}
+				}
+			} else if (input.type === 'PATH' && !input.optional && !isWired(v)) {
+				if (typeof v !== 'string' || !v.trim()) {
+					return { nodeId: n.id, nodeTitle: def.title, inputName: input.name, kind: input.kind || 'file' };
+				}
+			}
+		}
+		return null;
+	};
+	for (const r of roots) {
+		const hit = visit(r);
+		if (hit) return hit;
+	}
+	return null;
+}
+
 export async function run(targets = null) {
 	if (app.running) return;
-	await runGraph(app.doc.graph(), { targets, show: true });
+	const graph = app.doc.graph();
+	const missing = findMissingRequiredPath(graph, targets);
+	if (missing) {
+		app.select(missing.nodeId);
+		app.nodeState[missing.nodeId] = 'error';
+		app.say(`Select a ${missing.kind} for ${missing.nodeId}.${missing.inputName} before running (see the Setup Note)`, true);
+		app.refresh();
+		return;
+	}
+	await runGraph(graph, { targets, show: true });
 }
 
 export async function runGraph(graph, { targets = null, label = '', show = true, attachJobId = null } = {}) {

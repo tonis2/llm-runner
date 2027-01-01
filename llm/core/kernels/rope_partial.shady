@@ -1,0 +1,28 @@
+// Partial split-half RoPE in place on [n_tokens, n_heads * head_dim].
+// Rotates dims [0 .. rot_dim - 1] (pairs j and j + rot_dim/2); dims [rot_dim .. head_dim - 1]
+// pass through unchanged. cos_table / sin_table are [n_tokens, rot_dim / 2].
+// Dispatch: ceil(n_tokens * n_heads * (rot_dim / 2) / 128).
+float data[];
+float cos_table[];
+float sin_table[];
+struct Push @pushconstant { uint head_dim; uint rot_dim; uint n_heads; uint n_tokens; }
+Push pc;
+struct ComputeIn { uint3 id @builtin(global_invocation_id); }
+
+fn void main(ComputeIn input) @compute @threads(128, 1, 1)
+{
+    uint half_rot = pc.rot_dim / 2u;
+    uint per_token = pc.n_heads * half_rot;
+    uint i = input.id.x;
+    if (i >= pc.n_tokens * per_token) return;
+    uint tok = i / per_token;
+    uint head = (i % per_token) / half_rot;
+    uint j = i % half_rot;
+    float c = cos_table[tok * half_rot + j];
+    float s = sin_table[tok * half_rot + j];
+    uint base = tok * pc.n_heads * pc.head_dim + head * pc.head_dim + j;
+    float x0 = data[base];
+    float x1 = data[base + half_rot];
+    data[base] = x0 * c - x1 * s;
+    data[base + half_rot] = x1 * c + x0 * s;
+}

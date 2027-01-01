@@ -1,0 +1,36 @@
+// 2D reflect padding on NCHW tensor [c, h, w] -> [c, h + pt + pb, w + pl + pr].
+// Matches torch.nn.functional.pad(..., mode="reflect").
+// Dispatch: ceil(c * out_h * out_w / 256).
+float x[];
+float y[];
+struct Push @pushconstant {
+    uint c; uint h; uint w; uint pt; uint pb; uint pl; uint pr;
+}
+Push pc;
+struct ComputeIn { uint3 id @builtin(global_invocation_id); }
+
+fn uint reflect_idx(int idx, int len)
+{
+    if (len <= 1) return 0u;
+    if (idx < 0) idx = -idx;
+    if (idx >= len) idx = 2 * len - 2 - idx;
+    if (idx < 0) idx = 0;
+    if (idx >= len) idx = len - 1;
+    return uint(idx);
+}
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint out_h = pc.h + pc.pt + pc.pb;
+    uint out_w = pc.w + pc.pl + pc.pr;
+    uint total = pc.c * out_h * out_w;
+    uint i = input.id.x;
+    if (i >= total) return;
+    uint ow = i % out_w;
+    uint tmp = i / out_w;
+    uint oh = tmp % out_h;
+    uint ch = tmp / out_h;
+    uint ih = reflect_idx(int(oh) - int(pc.pt), int(pc.h));
+    uint iw = reflect_idx(int(ow) - int(pc.pl), int(pc.w));
+    y[i] = x[(ch * pc.h + ih) * pc.w + iw];
+}
