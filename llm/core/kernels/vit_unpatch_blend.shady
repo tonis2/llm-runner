@@ -1,0 +1,59 @@
+// Fused ViT3DDecoder unpatchify + overlap tail capture + spatial linear blending
+// into the temporal chunk canvas [3, 4*t, height, width].
+// Dispatch: ceil(3 * 4*t * 16*h * 16*w / 256).
+float patches[];
+float prev_row[];
+float prev_left[];
+float next_row[];
+float next_left[];
+float canvas[];
+struct Push @pushconstant {
+    uint t; uint h; uint w; uint height; uint width;
+    uint out_y; uint out_x;
+    uint ov_top; uint ov_bottom; uint ov_left; uint ov_right;
+    uint keep_h; uint keep_w;
+}
+Push pc;
+struct ComputeIn { uint3 id @builtin(global_invocation_id); }
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint oT = pc.t * 4u;
+    uint tile_h = pc.h * 16u;
+    uint tile_w = pc.w * 16u;
+    uint total = 3u * oT * tile_h * tile_w;
+    uint idx = input.id.x;
+    if (idx >= total) return;
+
+    uint x = idx % tile_w;
+    uint q = idx / tile_w;
+    uint y = q % tile_h;
+    q = q / tile_h;
+    uint f = q % oT;
+    uint c = q / oT;
+
+    uint row = ((f >> 2u) * pc.h + (y >> 4u)) * pc.w + (x >> 4u);
+    float v = patches[row * 3072u + c * 1024u + (f & 3u) * 256u + (y & 15u) * 16u + (x & 15u)];
+
+    if (pc.ov_bottom > 0u && y >= tile_h - pc.ov_bottom) {
+        uint ty = y - (tile_h - pc.ov_bottom);
+        next_row[((c * oT + f) * pc.ov_bottom + ty) * tile_w + x] = v;
+    }
+    if (pc.ov_right > 0u && x >= tile_w - pc.ov_right) {
+        uint tx = x - (tile_w - pc.ov_right);
+        next_left[((c * oT + f) * tile_h + y) * pc.ov_right + tx] = v;
+    }
+    if (y < pc.keep_h && x < pc.keep_w) {
+        if (pc.ov_top > 0u && y < pc.ov_top) {
+            float wy = float(y) / float(pc.ov_top);
+            float a = prev_row[((c * oT + f) * pc.ov_top + y) * tile_w + x];
+            v = a * (1.0 - wy) + v * wy;
+        }
+        if (pc.ov_left > 0u && x < pc.ov_left) {
+            float wx = float(x) / float(pc.ov_left);
+            float a = prev_left[((c * oT + f) * tile_h + y) * pc.ov_left + x];
+            v = a * (1.0 - wx) + v * wx;
+        }
+        canvas[((c * oT + f) * pc.height + (pc.out_y + y)) * pc.width + (pc.out_x + x)] = v;
+    }
+}

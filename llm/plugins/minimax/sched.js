@@ -27,6 +27,16 @@ export function temporalShape(length) {
 	return { frameCount, latentT, audioT };
 }
 
+export function secondsToFrames(seconds) {
+	const raw = Math.max(0, Number(seconds) || 0) * FPS;
+	const k = Math.max(0, Math.round((raw - 5) / 17));
+	return k * 17 + 5;
+}
+
+export function temporalShapeFromSeconds(seconds) {
+	return temporalShape(secondsToFrames(seconds));
+}
+
 export function timeSnrShift(shift, t) {
 	return (shift * t) / (1.0 + (shift - 1.0) * t);
 }

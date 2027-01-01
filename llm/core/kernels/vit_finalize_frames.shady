@@ -1,0 +1,54 @@
+// Fused ViT3DDecoder temporal overlap blend + ImageNet denorm + clamp [0, 1]
+// + uint8 RGB pack (and optional planar [3, total_frames, height, width] float dump).
+// Dispatch: ceil(copy_frames * height * width / 256).
+float canvas[];
+float prev_overlap[];
+uint8 rgb_out[];
+float floats_out[];
+struct Push @pushconstant {
+    uint height; uint width; uint clip_t; uint f_start;
+    uint copy_frames; uint write_pos; uint total_frames;
+    uint has_overlap; uint overlap_frames; uint write_floats;
+}
+Push pc;
+struct ComputeIn { uint3 id @builtin(global_invocation_id); }
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint hw = pc.height * pc.width;
+    uint total = pc.copy_frames * hw;
+    uint idx = input.id.x;
+    if (idx >= total) return;
+
+    uint f = idx / hw;
+    uint p = idx % hw;
+    uint src_f = pc.f_start + f;
+    uint dst_f = pc.write_pos + f;
+    bool blend = (pc.has_overlap != 0u) && (f < pc.overlap_frames);
+    float wb = blend ? (float(f) / float(pc.overlap_frames)) : 1.0;
+    float wa = 1.0 - wb;
+
+    float v0 = canvas[(0u * pc.clip_t + src_f) * hw + p];
+    float v1 = canvas[(1u * pc.clip_t + src_f) * hw + p];
+    float v2 = canvas[(2u * pc.clip_t + src_f) * hw + p];
+    if (blend) {
+        v0 = prev_overlap[(0u * pc.overlap_frames + f) * hw + p] * wa + v0 * wb;
+        v1 = prev_overlap[(1u * pc.overlap_frames + f) * hw + p] * wa + v1 * wb;
+        v2 = prev_overlap[(2u * pc.overlap_frames + f) * hw + p] * wa + v2 * wb;
+    }
+
+    float r = min(1.0, max(0.0, v0 * 0.229 + 0.485));
+    float g = min(1.0, max(0.0, v1 * 0.224 + 0.456));
+    float b = min(1.0, max(0.0, v2 * 0.225 + 0.406));
+
+    uint rgb_off = (dst_f * hw + p) * 3u;
+    rgb_out[rgb_off + 0u] = uint8(uint(floor(r * 255.0 + 0.5)));
+    rgb_out[rgb_off + 1u] = uint8(uint(floor(g * 255.0 + 0.5)));
+    rgb_out[rgb_off + 2u] = uint8(uint(floor(b * 255.0 + 0.5)));
+
+    if (pc.write_floats != 0u) {
+        floats_out[(0u * pc.total_frames + dst_f) * hw + p] = r;
+        floats_out[(1u * pc.total_frames + dst_f) * hw + p] = g;
+        floats_out[(2u * pc.total_frames + dst_f) * hw + p] = b;
+    }
+}

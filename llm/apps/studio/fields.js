@@ -9,7 +9,7 @@ import { THEME } from './theme.js';
 const { Row, TextField, Select, Checkbox, Button, Label, DragFloat, Tooltip } = three.ui;
 
 const PRIMARY_INPUTS = new Set([
-	'prompt', 'path', 'weights', 'width', 'height', 'steps', 'seed', 'cfg',
+	'prompt', 'path', 'weights', 'width', 'height', 'seconds', 'steps', 'seed', 'cfg',
 	'strength', 'resolution', 'mode', 'vertices', 'lora', 'positive', 'negative',
 ]);
 
@@ -53,6 +53,7 @@ export function paramRange(input) {
 	const name = input.name;
 	if (name === 'steps') return { min: 1, max: 150, step: 1, decimals: 0, speed: 0.25 };
 	if (name === 'width' || name === 'height') return { min: 0, max: 4096, step: 16, decimals: 0, speed: 2.0 };
+	if (name === 'seconds') return { min: 0.2, max: 30, step: 0.1, decimals: 1, speed: 0.05, suffix: 's' };
 	if (name === 'resolution') return { min: 256, max: 2048, step: 32, decimals: 0, speed: 2.0 };
 	if (name === 'cfg') return { min: 0, max: 20, step: 0.1, decimals: 2, speed: 0.05 };
 	if (name === 'strength') return { min: 0, max: 1, step: 0.01, decimals: 2, speed: 0.005 };
@@ -109,6 +110,7 @@ export function editor(n, input, { key, width, height = 0, textSize = 12, compac
 			const drag = new DragFloat({
 				key,
 				label: input.name,
+				...(range.suffix ? { suffix: range.suffix } : {}),
 				value: numVal,
 				min: range.min,
 				max: range.max,

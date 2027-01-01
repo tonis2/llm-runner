@@ -1,0 +1,141 @@
+// Tiled exact F32-accumulated F16 matmul with optional bias, scale, and accumulate.
+// 64m x 128n output tile per workgroup, K = 16 per step, 256 threads (16m x 16n),
+// each thread computing a 4m x 8n output patch as eight float4 accumulators.
+// Requires in_dim even. Dispatch: ceil(seq/64) * ceil(out_dim/128).
+uint w[];
+float bias[];
+float x[];
+float y[];
+struct Push @pushconstant {
+    uint out_dim; uint in_dim; uint seq_len; uint row_offset;
+    float scale; uint accumulate; uint has_bias;
+}
+Push pc;
+shared float4 As[272];    // [16 k][16 m4 + 1]
+shared float4 Bs[528];    // [16 k][32 n4 + 1]
+struct ComputeIn { uint3 gid @builtin(workgroup_id); uint3 lid @builtin(local_invocation_id); }
+
+fn float a_at(uint gm, uint col)
+{
+    return (gm < pc.seq_len && col < pc.in_dim) ? x[gm * pc.in_dim + col] : 0.0;
+}
+
+fn void store4(uint gm, uint gn0, float4 v)
+{
+    if (gm >= pc.seq_len) return;
+    float s = pc.scale;
+    uint acc = pc.accumulate;
+    uint hb = pc.has_bias;
+    uint ro = pc.row_offset;
+    uint base = gm * pc.out_dim + gn0;
+    if (gn0 + 0u < pc.out_dim) {
+        float val = v.x * s + (hb != 0u ? bias[ro + gn0 + 0u] : 0.0);
+        y[base + 0u] = (acc != 0u) ? (y[base + 0u] + val) : val;
+    }
+    if (gn0 + 1u < pc.out_dim) {
+        float val = v.y * s + (hb != 0u ? bias[ro + gn0 + 1u] : 0.0);
+        y[base + 1u] = (acc != 0u) ? (y[base + 1u] + val) : val;
+    }
+    if (gn0 + 2u < pc.out_dim) {
+        float val = v.z * s + (hb != 0u ? bias[ro + gn0 + 2u] : 0.0);
+        y[base + 2u] = (acc != 0u) ? (y[base + 2u] + val) : val;
+    }
+    if (gn0 + 3u < pc.out_dim) {
+        float val = v.w * s + (hb != 0u ? bias[ro + gn0 + 3u] : 0.0);
+        y[base + 3u] = (acc != 0u) ? (y[base + 3u] + val) : val;
+    }
+}
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1)
+{
+    uint gi = input.lid.x;
+    uint tiles_n = (pc.out_dim + 127u) / 128u;
+    uint tile_m = input.gid.x / tiles_n;
+    uint tile_n = input.gid.x % tiles_n;
+    uint pos_base = tile_m * 64u;
+    uint row_base = pc.row_offset + tile_n * 128u;
+    uint row_upper = pc.row_offset + pc.out_dim;
+    uint tm = gi / 16u;
+    uint tn = gi % 16u;
+
+    float4 c00 = float4(0.0);
+    float4 c01 = float4(0.0);
+    float4 c10 = float4(0.0);
+    float4 c11 = float4(0.0);
+    float4 c20 = float4(0.0);
+    float4 c21 = float4(0.0);
+    float4 c30 = float4(0.0);
+    float4 c31 = float4(0.0);
+
+    uint a_k = gi & 15u;
+    uint a_m4 = gi >> 4u;
+    uint a_gm = pos_base + a_m4 * 4u;
+
+    uint b_k2 = gi & 7u;
+    uint b_n4 = gi >> 3u;
+    uint b_gn = row_base + b_n4 * 4u;
+
+    uint k_tiles = (pc.in_dim + 15u) / 16u;
+    for (uint t = 0u; t < k_tiles; t++) {
+        uint k_base = t * 16u;
+        uint col = k_base + a_k;
+        As[a_k * 17u + a_m4] = float4(
+            a_at(a_gm + 0u, col),
+            a_at(a_gm + 1u, col),
+            a_at(a_gm + 2u, col),
+            a_at(a_gm + 3u, col));
+
+        uint gk = k_base + b_k2 * 2u;
+        float lo0 = 0.0; float hi0 = 0.0;
+        float lo1 = 0.0; float hi1 = 0.0;
+        float lo2 = 0.0; float hi2 = 0.0;
+        float lo3 = 0.0; float hi3 = 0.0;
+        if (gk < pc.in_dim) {
+            if (b_gn + 0u < row_upper) {
+                uint wd = w[((b_gn + 0u) * pc.in_dim + gk) >> 1u];
+                lo0 = unpack_f16(wd & 65535u); hi0 = unpack_f16(wd >> 16u);
+            }
+            if (b_gn + 1u < row_upper) {
+                uint wd = w[((b_gn + 1u) * pc.in_dim + gk) >> 1u];
+                lo1 = unpack_f16(wd & 65535u); hi1 = unpack_f16(wd >> 16u);
+            }
+            if (b_gn + 2u < row_upper) {
+                uint wd = w[((b_gn + 2u) * pc.in_dim + gk) >> 1u];
+                lo2 = unpack_f16(wd & 65535u); hi2 = unpack_f16(wd >> 16u);
+            }
+            if (b_gn + 3u < row_upper) {
+                uint wd = w[((b_gn + 3u) * pc.in_dim + gk) >> 1u];
+                lo3 = unpack_f16(wd & 65535u); hi3 = unpack_f16(wd >> 16u);
+            }
+        }
+        Bs[(b_k2 * 2u) * 33u + b_n4] = float4(lo0, lo1, lo2, lo3);
+        Bs[(b_k2 * 2u + 1u) * 33u + b_n4] = float4(hi0, hi1, hi2, hi3);
+        barrier;
+
+        for (uint k = 0u; k < 16u; k++) {
+            float4 a = As[k * 17u + tm];
+            float4 b0 = Bs[k * 33u + tn];
+            float4 b1 = Bs[k * 33u + 16u + tn];
+            c00 += a.x * b0;
+            c01 += a.x * b1;
+            c10 += a.y * b0;
+            c11 += a.y * b1;
+            c20 += a.z * b0;
+            c21 += a.z * b1;
+            c30 += a.w * b0;
+            c31 += a.w * b1;
+        }
+        barrier;
+    }
+
+    uint gn0 = tile_n * 128u + tn * 4u;
+    uint gn1 = gn0 + 64u;
+    store4(pos_base + tm * 4u + 0u, gn0, c00);
+    store4(pos_base + tm * 4u + 0u, gn1, c01);
+    store4(pos_base + tm * 4u + 1u, gn0, c10);
+    store4(pos_base + tm * 4u + 1u, gn1, c11);
+    store4(pos_base + tm * 4u + 2u, gn0, c20);
+    store4(pos_base + tm * 4u + 2u, gn1, c21);
+    store4(pos_base + tm * 4u + 3u, gn0, c30);
+    store4(pos_base + tm * 4u + 3u, gn1, c31);
+}

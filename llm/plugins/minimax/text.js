@@ -138,9 +138,9 @@ function loadVisionWeights(m) {
 		pos: m.upload('visual.pos_embed.weight', 'f32'),
 		mergerNormW: m.upload('visual.merger.norm.weight', 'f32'),
 		mergerNormB: m.upload('visual.merger.norm.bias', 'f32'),
-		mergerFc1W: m.upload('visual.merger.linear_fc1.weight', 'f32'),
+		mergerFc1W: m.upload('visual.merger.linear_fc1.weight', 'f16'),
 		mergerFc1B: m.upload('visual.merger.linear_fc1.bias', 'f32'),
-		mergerFc2W: m.upload('visual.merger.linear_fc2.weight', 'f32'),
+		mergerFc2W: m.upload('visual.merger.linear_fc2.weight', 'f16'),
 		mergerFc2B: m.upload('visual.merger.linear_fc2.bias', 'f32'),
 	};
 	const blocks = [];
@@ -150,17 +150,17 @@ function loadVisionWeights(m) {
 		blocks.push({
 			ln1w: m.upload(`${p}norm1.weight`, 'f32'),
 			ln1b: m.upload(`${p}norm1.bias`, 'f32'),
-			qkvW: m.upload(`${p}attn.qkv.weight`, 'f32'),
+			qkvW: m.upload(`${p}attn.qkv.weight`, 'f16'),
 			qb: upload(qkvBias.subarray(0, D)),
 			kb: upload(qkvBias.subarray(D, 2 * D)),
 			vb: upload(qkvBias.subarray(2 * D, 3 * D)),
-			projW: m.upload(`${p}attn.proj.weight`, 'f32'),
+			projW: m.upload(`${p}attn.proj.weight`, 'f16'),
 			projB: m.upload(`${p}attn.proj.bias`, 'f32'),
 			ln2w: m.upload(`${p}norm2.weight`, 'f32'),
 			ln2b: m.upload(`${p}norm2.bias`, 'f32'),
-			fc1W: m.upload(`${p}mlp.linear_fc1.weight`, 'f32'),
+			fc1W: m.upload(`${p}mlp.linear_fc1.weight`, 'f16'),
 			fc1B: m.upload(`${p}mlp.linear_fc1.bias`, 'f32'),
-			fc2W: m.upload(`${p}mlp.linear_fc2.weight`, 'f32'),
+			fc2W: m.upload(`${p}mlp.linear_fc2.weight`, 'f16'),
 			fc2B: m.upload(`${p}mlp.linear_fc2.bias`, 'f32'),
 		});
 	}
@@ -170,9 +170,9 @@ function loadVisionWeights(m) {
 		deepstack.push({
 			normW: m.upload(`${p}norm.weight`, 'f32'),
 			normB: m.upload(`${p}norm.bias`, 'f32'),
-			fc1W: m.upload(`${p}linear_fc1.weight`, 'f32'),
+			fc1W: m.upload(`${p}linear_fc1.weight`, 'f16'),
 			fc1B: m.upload(`${p}linear_fc1.bias`, 'f32'),
-			fc2W: m.upload(`${p}linear_fc2.weight`, 'f32'),
+			fc2W: m.upload(`${p}linear_fc2.weight`, 'f16'),
 			fc2B: m.upload(`${p}linear_fc2.bias`, 'f32'),
 		});
 	}
@@ -181,9 +181,9 @@ function loadVisionWeights(m) {
 
 function visionMergerMlp(fc1W, fc1B, fc2W, fc2B, x, tmp, out, rows) {
 	const W = 4 * VIS.dim;
-	op.linearBiasRows(fc1W, fc1B, x, tmp, W, W, rows);
+	op.matmulF16(fc1W, x, tmp, W, W, rows, { bias: fc1B });
 	op.geluErf(tmp, rows * W);
-	op.linearBiasRows(fc2W, fc2B, tmp, out, VIS.outDim, W, rows);
+	op.matmulF16(fc2W, tmp, out, VIS.outDim, W, rows, { bias: fc2B });
 }
 
 async function encodeSingleVisionImage(vw, img) {
@@ -194,10 +194,14 @@ async function encodeSingleVisionImage(vw, img) {
 	const gh = h / VIS.patch, gw = w / VIS.patch, N = gh * gw, M = N / 4;
 	const imgT = upload(pixels);
 	const patches = f32(N * 3 * VIS.patch * VIS.patch);
+	const usePadded = op.matrixCoresOn() && (three.compute.limits.maxSharedMemory ?? 0) >= 34000;
 	const a = {
 		h: f32(N * D), x: f32(N * D), q: f32(N * D), k: f32(N * D), v: f32(N * D),
-		qp: f32(N * H * VIS.headPad), kp: f32(N * H * VIS.headPad), vp: f32(N * H * VIS.headPad),
-		o: f32(N * H * VIS.headPad), ffn: f32(N * F),
+		qp: f32(N * H * (usePadded ? 128 : VIS.headPad)),
+		kp: f32(N * H * (usePadded ? 128 : VIS.headPad)),
+		vp: f32(N * H * (usePadded ? 128 : VIS.headPad)),
+		o: f32(N * H * (usePadded ? 128 : VIS.headPad)),
+		ffn: f32(N * F),
 		merged: f32(M * 4 * D), m1: f32(M * 4 * D),
 		posT: f32(VIS.grid * VIS.grid * D),
 	};
@@ -216,26 +220,30 @@ async function encodeSingleVisionImage(vw, img) {
 		for (let l = 0; l < VIS.depth; l++) {
 			const b = vw.blocks[l];
 			op.layerNormAffine(a.h, b.ln1w, b.ln1b, a.x, D, N, VIS.eps);
-			op.matmul(b.qkvW, a.x, a.q, D, D, N, 0, true);
-			op.matmul(b.qkvW, a.x, a.k, D, D, N, D, true);
-			op.matmul(b.qkvW, a.x, a.v, D, D, N, 2 * D);
+			op.matmulF16(b.qkvW, a.x, a.q, D, D, N, { rowOffset: 0, independent: true });
+			op.matmulF16(b.qkvW, a.x, a.k, D, D, N, { rowOffset: D, independent: true });
+			op.matmulF16(b.qkvW, a.x, a.v, D, D, N, { rowOffset: 2 * D });
 			op.biasAdd(a.q, b.qb, N * D, D);
 			op.biasAdd(a.k, b.kb, N * D, D);
 			op.biasAdd(a.v, b.vb, N * D, D);
 			op.ropeNeox(a.q, rope.cos, rope.sin, hd, H, N, true);
 			op.ropeNeox(a.k, rope.cos, rope.sin, hd, H, N);
-			op.padHeads(a.q, a.qp, N, H, hd, VIS.headPad);
-			op.padHeads(a.k, a.kp, N, H, hd, VIS.headPad);
-			op.padHeads(a.v, a.vp, N, H, hd, VIS.headPad);
-			op.flashAttentionScalar(a.qp, a.kp, a.vp, a.o, H, N, VIS.headPad, 1 / Math.sqrt(hd));
-			op.copyRows(a.o, a.x, N * H, hd, hd, 0, VIS.headPad);
-			op.linearBiasRows(b.projW, b.projB, a.x, a.q, D, D, N);
+			if (usePadded) {
+				op.attentionPadded(a.q, a.k, a.v, a.x, { q: a.qp, k: a.kp, v: a.vp, o: a.o }, H, hd, N, N, 1 / Math.sqrt(hd));
+			} else {
+				op.padHeads(a.q, a.qp, N, H, hd, VIS.headPad);
+				op.padHeads(a.k, a.kp, N, H, hd, VIS.headPad);
+				op.padHeads(a.v, a.vp, N, H, hd, VIS.headPad);
+				op.flashAttentionScalar(a.qp, a.kp, a.vp, a.o, H, N, VIS.headPad, 1 / Math.sqrt(hd));
+				op.copyRows(a.o, a.x, N * H, hd, hd, 0, VIS.headPad);
+			}
+			op.matmulF16(b.projW, a.x, a.q, D, D, N, { bias: b.projB });
 			op.add(a.h, a.q, N * D);
 
 			op.layerNormAffine(a.h, b.ln2w, b.ln2b, a.x, D, N, VIS.eps);
-			op.linearBiasRows(b.fc1W, b.fc1B, a.x, a.ffn, F, D, N);
+			op.matmulF16(b.fc1W, a.x, a.ffn, F, D, N, { bias: b.fc1B });
 			op.gelu(a.ffn, N * F);
-			op.linearBiasRows(b.fc2W, b.fc2B, a.ffn, a.q, D, F, N);
+			op.matmulF16(b.fc2W, a.ffn, a.q, D, F, N, { bias: b.fc2B });
 			op.add(a.h, a.q, N * D);
 
 			const dsIdx = VIS.deepstackAt.indexOf(l);
@@ -453,10 +461,12 @@ export async function encodeMiniMaxPrompt(textModelPath, prompt, opts = {}) {
 						copy(deep, hidden, b.rows * dim * 4, 0, b.at * dim * 4);
 					}
 				}
-				await breathe(true);
+				// Ensure streamed layer weights finish executing before disposal.
+				submit();
 				inLn.dispose(); postLn.dispose(); qNorm.dispose(); kNorm.dispose();
 				disposeNvfp4(qW); disposeNvfp4(kW); disposeNvfp4(vW); disposeNvfp4(oW);
 				disposeNvfp4(gateW); disposeNvfp4(upW); disposeNvfp4(downW);
+				if ((l + 1) % 5 === 0) await breathe(false);
 			}
 			llm.print(`  [minimax/text] ${LM.nLayers} layers x ${n} tokens in ${llm.since(tl)} (total ${llm.since(t0)})`);
 		} finally {

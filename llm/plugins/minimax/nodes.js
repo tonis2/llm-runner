@@ -6,10 +6,10 @@ import { defineNodes } from '/core/graph/registry.js';
 import { saveNodeOutput } from '/core/graph/output.js';
 import { encodeMiniMaxPrompt } from './text.js';
 import { MiniMaxDiT, VIDEO_LATENT_DIM, AUDIO_LATENT_DIM } from './dit.js';
-import { decodeVideoLatents, encodeImageLatent } from './video_vae.js';
+import { MiniMaxVideoVAE, decodeVideoLatents, encodeImageLatent } from './video_vae.js';
 import { decodeAudioLatents } from './audio_vae.js';
 import {
-	temporalShape, simpleSigmas, resMultistepUpdate, eulerUpdate,
+	FPS, temporalShapeFromSeconds, simpleSigmas, resMultistepUpdate, eulerUpdate,
 	DEFAULT_SHIFT_VIDEO, DEFAULT_SHIFT_AUDIO,
 } from './sched.js';
 
@@ -41,7 +41,8 @@ defineNodes('minimax', {
 		outputs: { vae: 'VAE' },
 		run({ path }) {
 			if (!llm.exists(path)) throw new Error(`no video VAE at ${path}`);
-			return { vae: { kind: 'minimax_video', format: 'minimax_video', path } };
+			const handle = new MiniMaxVideoVAE(path);
+			return { vae: { kind: 'minimax_video', format: 'minimax_video', path, handle, dispose() { handle.dispose(); } } };
 		},
 	},
 
@@ -81,14 +82,14 @@ defineNodes('minimax', {
 	'minimax.condition': {
 		title: 'MiniMax H3 prompt',
 		category: 'conditioning',
-		description: 'Encodes raw prompt (no chat template) plus optional keyframes (fl2v) or reference images (ref2v) via Qwen3-VL-32B and the Video VAE.',
+		description: 'Encodes raw prompt (no chat template) plus optional keyframes (fl2v) or reference images (ref2v) via Qwen3-VL-32B and the Video VAE. Duration is in seconds, auto-aligned to 24 fps (17k + 5 frames).',
 		inputs: {
 			encoder: 'TEXT_ENCODER',
 			vae: 'VAE?',
 			prompt: 'STRING*=',
 			width: 'INT=1344',
 			height: 'INT=768',
-			length: 'INT=73',
+			seconds: 'FLOAT=3.0',
 			mode: 'ENUM(fl2v|ref2v)=fl2v',
 			first_frame: 'IMAGE?',
 			last_frame: 'IMAGE?',
@@ -96,11 +97,12 @@ defineNodes('minimax', {
 			ref_image_2: 'IMAGE?',
 		},
 		outputs: { cond: 'CONDITIONING' },
-		async run({ encoder, vae, prompt, width, height, length, mode, first_frame, last_frame, ref_image_1, ref_image_2 }) {
+		async run({ encoder, vae, prompt, width, height, seconds, mode, first_frame, last_frame, ref_image_1, ref_image_2 }) {
 			if (encoder.kind !== 'minimax_qwen3vl') throw new Error(`minimax.condition needs minimax.text_encoder, not ${encoder.kind}`);
 			const W = Math.max(32, Math.round(width / 32) * 32);
 			const H = Math.max(32, Math.round(height / 32) * 32);
-			const { frameCount, latentT, audioT } = temporalShape(length);
+			const { frameCount, latentT, audioT } = temporalShapeFromSeconds(seconds);
+			llm.print(`  [minimax/cond] ${W}x${H}, ${seconds}s -> ${frameCount}f (${(frameCount / FPS).toFixed(2)}s @ ${FPS}fps)`);
 
 			const images = [];
 			const keyframes = [];
@@ -118,7 +120,7 @@ defineNodes('minimax', {
 					images.push(resized);
 					refItems.push({ type: 'image' });
 					if (vae) {
-						const enc = encodeImageLatent(vae.path, resized);
+						const enc = encodeImageLatent(vae.handle ?? vae.path, resized);
 						refs.push({ kind: 'image', h: enc.h, w: enc.w, latent: enc.data });
 					}
 				}
@@ -137,7 +139,7 @@ defineNodes('minimax', {
 					throw new Error('fl2v keyframe conditioning needs minimax.video_vae wired into `vae`');
 				}
 				for (const kf of keyframes) {
-					const enc = encodeImageLatent(vae.path, kf.img);
+					const enc = encodeImageLatent(vae.handle ?? vae.path, kf.img);
 					kf.latent = enc.data;
 					kf.t = enc.t;
 					delete kf.img;
@@ -251,7 +253,7 @@ defineNodes('minimax', {
 		outputs: { video: 'VIDEO', preview: 'IMAGE' },
 		async run({ vae, latent }) {
 			if (vae.kind !== 'minimax_video') throw new Error(`minimax.decode_video needs minimax.video_vae, not ${vae.kind}`);
-			const vid = await decodeVideoLatents(vae.path, latent.data, latent.t, latent.h, latent.w);
+			const vid = await decodeVideoLatents(vae.handle ?? vae.path, latent.data, latent.t, latent.h, latent.w);
 			return { video: vid, preview: middleFrameImage(vid) };
 		},
 	},

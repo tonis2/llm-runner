@@ -185,7 +185,7 @@ export function transposeChannelSpatial(x, y, channels, spatial, direction) {
 
 // Q, K, V [heads, seq, hd] -> out [seq, heads * hd], non-causal.
 export function flashAttention(q, k, v, out, heads, seq, hd = 128) {
-	if (coopWave32 && hd === 128 && (L.maxSharedMemory ?? 0) >= 64000) {
+	if (coopWave32 && hd === 128 && (L.maxSharedMemory ?? 0) >= 34000) {
 		flashAttentionSplit(q, null, null, k, v, out, heads, seq, 0, seq);
 		return;
 	}
@@ -209,7 +209,10 @@ export function flashAttention(q, k, v, out, heads, seq, hd = 128) {
 export function flashAttentionSplit(q, k1, v1, k2, v2, out, heads, qLen, l1, l2, limits = null, layout = null, scale = 1 / Math.sqrt(128)) {
 	const bindings = [q, l1 > 0 ? k1 : k2, l1 > 0 ? v1 : v2, k2, v2, limits ?? q, out];
 	const { stride = l1, skipAt = l1, skipLen = 0 } = layout ?? {};
-	dispatch('flash_attention_split', bindings, [groups(qLen, 128), heads],
+	const use48k = (L.maxSharedMemory ?? 0) < 64000;
+	const name = use48k ? 'flash_attention_split_48k' : 'flash_attention_split';
+	const rowsPerWg = use48k ? 64 : 128;
+	dispatch(name, bindings, [groups(qLen, rowsPerWg), heads],
 		pc('uuuufuuuu', heads, qLen, l1, l2, scale, limits ? 1 : 0, stride, skipAt, skipLen));
 }
 // Head-64 attention on the matrix cores, from rows: q, k, v [seq, heads * 64]
@@ -301,9 +304,9 @@ export function conv2d(conv, x, y, h, w, stride = 1, pad = null, out = null, ref
 	const push = pc('uuuuuuuuuuuu', conv.inC, conv.outC, h, w, k, k, stride, p + (reflect && p > 0 ? 65536 : 0), 1, oh, ow, conv.bias ? 1 : 0);
 	// A narrow input that is not a multiple of 32 (144) runs a half-empty last chunk.
 	const coopIn = conv.inC % 32 === 0 || (conv.inC % 16 === 0 && conv.inC >= 128);
-	if (stride === 1 && 2 * p === k - 1 && matrixCores && coopIn && conv.outC % 4 === 0) {
+	if (stride === 1 && 2 * p === k - 1 && (matrixCores || coopWave32) && coopIn && conv.outC % 4 === 0) {
 		// A size-keeping conv (3x3 or 1x1) as an implicit GEMM on the matrix cores.
-		dispatch('conv2d_coop', [conv.weight, bias, x, y], [groups(oh * ow, 128) * groups(conv.outC, 128)], push);
+		dispatch(matrixCores ? 'conv2d_coop' : 'conv2d_coop_w32', [conv.weight, bias, x, y], [groups(oh * ow, 128) * groups(conv.outC, 128)], push);
 	} else if (k === 3 && stride === 1 && p === 1) {
 		dispatch('conv2d_3x3', [conv.weight, bias, x, y], [groups(ow, 16), groups(oh, 16), groups(conv.outC, 4)], push);
 	} else {
@@ -513,9 +516,13 @@ export function matmulInt8Rowwise(w, scale, x, y, out, inDim, seq, rowOffset = 0
 
 // NVFP4 matmul with optional AWQ pre_quant_scale:
 // y[seq, out] = scale2 * ((x * pqs) @ (fp4(w) * f8(ws))^T)
-export function matmulNvfp4(w, ws, scale2, pqs, x, y, out, inDim, seq, rowOffset = 0, independent = false) {
+export function matmulNvfp4(w, ws, scale2, pqs, x, y, out, inDim, seq, rowOffset = 0, independent = false, exact = false) {
 	const push = pc('uuuufu', out, inDim, seq, rowOffset, scale2, pqs ? 1 : 0);
-	dispatch('matmul_nvfp4', [w, ws, pqs ?? x, x, y], [groups(seq, 32) * groups(out, 32)], push, independent);
+	if (coopWave32 && !exact && seq >= 16 && inDim % 32 === 0) {
+		dispatch('matmul_nvfp4_coop', [w, ws, pqs ?? x, x, y], [groups(seq, 128) * groups(out, 128)], push, independent);
+	} else {
+		dispatch('matmul_nvfp4', [w, ws, pqs ?? x, x, y], [groups(seq, 32) * groups(out, 32)], push, independent);
+	}
 }
 
 // Partial split-half RoPE in place on [tokens, heads * headDim].
@@ -588,6 +595,9 @@ export function matmulF16(w, x, y, out, inDim, seq, opts = {}) {
 		dispatch('matmul_f16_coop_w32', [w, x, y], [groups(seq, 128) * groups(out, 128)],
 			pc('uuuufu', out, inDim, seq, rowOffset, scale_, accumulate), independent);
 		if (bias) biasAdd(y, bias, seq * out, out);
+	} else if (seq >= 16 && inDim >= 16 && inDim % 2 === 0) {
+		dispatch('matmul_f16_tiled', [w, bias ?? y, x, y], [groups(seq, 64) * groups(out, 128)],
+			pc('uuuufuu', out, inDim, seq, rowOffset, scale_, accumulate, bias ? 1 : 0), independent);
 	} else {
 		dispatch('matmul_f16_bias', [w, bias ?? y, x, y], [groups(seq * out, 256)],
 			pc('uuuufuu', out, inDim, seq, rowOffset, scale_, accumulate, bias ? 1 : 0), independent);
@@ -606,4 +616,19 @@ export function padReflect2d(x, y, c, h, w, pt, pb, pl, pr) {
 export function deinterleaveQkv(qkv, q, k, v, seq, heads, hd) {
 	dispatch('deinterleave_qkv', [qkv, q, k, v], [groups(seq * heads * hd, 256)],
 		pc('uuu', seq, heads, hd));
+}
+
+// Fused ViT3DDecoder unpatchify + overlap tail capture + spatial linear blending into canvas.
+export function vitUnpatchBlend(patches, prevRow, prevLeft, nextRow, nextLeft, canvas, t, h, w, height, width, outY, outX, ovTop, ovBottom, ovLeft, ovRight, keepH, keepW) {
+	const total = 3 * (t * 4) * (h * 16) * (w * 16);
+	dispatch('vit_unpatch_blend', [patches, prevRow, prevLeft, nextRow, nextLeft, canvas], [groups(total, 256)],
+		pc('uuuuuuuuuuuuu', t, h, w, height, width, outY, outX, ovTop, ovBottom, ovLeft, ovRight, keepH, keepW));
+}
+
+// Fused ViT3DDecoder temporal overlap blend + ImageNet denorm + clamp + uint8 RGB pack (+ optional floats).
+export function vitFinalizeFrames(canvas, prevOverlap, rgbOut, floatsOut, height, width, clipT, fStart, copyFrames, writePos, totalFrames, hasOverlap, overlapFrames, writeFloats) {
+	if (copyFrames <= 0) return;
+	const total = copyFrames * height * width;
+	dispatch('vit_finalize_frames', [canvas, prevOverlap, rgbOut, floatsOut], [groups(total, 256)],
+		pc('uuuuuuuuuu', height, width, clipT, fStart, copyFrames, writePos, totalFrames, hasOverlap ? 1 : 0, overlapFrames, writeFloats ? 1 : 0));
 }

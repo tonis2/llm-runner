@@ -8,13 +8,14 @@ import { loraList } from '/core/weights/lora.js';
 import { Executor, link } from '/core/graph/executor.js';
 import '/core/nodes.js';
 import './nodes.js';
+import { FPS, secondsToFrames } from './sched.js';
 
 export function minimaxGraph(config) {
 	const nodes = [];
 	const add = (id, type, params) => nodes.push({ id, type, params });
 	const width = config.width ?? 768;
 	const height = config.height ?? 512;
-	const length = config.length ?? 22;
+	const seconds = config.seconds ?? (config.length != null ? Number(config.length) / FPS : 1.0);
 	const steps = config.steps ?? 8;
 	const mode = config.mode ?? 'fl2v';
 
@@ -31,7 +32,7 @@ export function minimaxGraph(config) {
 		prompt: config.prompt ?? '',
 		width,
 		height,
-		length,
+		seconds,
 		mode,
 	};
 	if (config.first_frame) {
@@ -83,7 +84,8 @@ llm.plugin({
 	async generate(config) {
 		const start = llm.now();
 		useMatrixCores(config.matrix_cores ?? true);
-		llm.print(`\n=== MiniMax H3: ${config.width ?? 768}x${config.height ?? 512}, ${config.length ?? 22}f, ${config.steps ?? 8} steps, seed ${config.seed ?? 42} ===`);
+		const seconds = config.seconds ?? (config.length != null ? Number(config.length) / FPS : 1.0);
+		llm.print(`\n=== MiniMax H3: ${config.width ?? 768}x${config.height ?? 512}, ${seconds}s (${secondsToFrames(seconds)}f), ${config.steps ?? 8} steps, seed ${config.seed ?? 42} ===`);
 		const { results } = await new Executor().run(minimaxGraph(config));
 		llm.print(`=== done in ${llm.since(start)} ===`);
 		return results.save;

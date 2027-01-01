@@ -7,7 +7,7 @@
 		{"id": "first", "type": "core.load_image", "params": {"path": ""}},
 		{"id": "lora", "type": "core.lora", "params": {"path": "", "strength": 1.0}},
 		{"id": "dit", "type": "minimax.load", "params": {"path": "", "lora": {"from": "lora.lora"}}},
-		{"id": "cond", "type": "minimax.condition", "params": {"encoder": {"from": "te.encoder"}, "vae": {"from": "vvae.vae"}, "first_frame": {"from": "first.image"}, "prompt": "The scene comes alive with gentle camera motion and soft wind. Audio: natural outdoor ambience.", "width": 768, "height": 512, "length": 73, "mode": "fl2v"}},
+		{"id": "cond", "type": "minimax.condition", "params": {"encoder": {"from": "te.encoder"}, "vae": {"from": "vvae.vae"}, "first_frame": {"from": "first.image"}, "prompt": "The scene comes alive with gentle camera motion and soft wind. Audio: natural outdoor ambience.", "width": 768, "height": 512, "seconds": 3.0, "mode": "fl2v"}},
 		{"id": "sample", "type": "minimax.sample", "params": {"positive": {"from": "cond.cond"}, "model": {"from": "dit.model"}, "steps": 8, "seed": 42, "shift_video": 12.0, "shift_audio": 3.0, "sampler": "res_multistep"}},
 		{"id": "dec_v", "type": "minimax.decode_video", "params": {"vae": {"from": "vvae.vae"}, "latent": {"from": "sample.video_latent"}}},
 		{"id": "dec_a", "type": "minimax.decode_audio", "params": {"vae": {"from": "avae.vae"}, "latent": {"from": "sample.audio_latent"}}},

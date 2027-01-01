@@ -3,7 +3,7 @@
 // reflect-padded 2D conv taking temporal tap kt - 1).
 // Exact port of ComfyUI comfy/ldm/minimax/vae.py.
 
-import { llm, f32 } from '/core/llm.js';
+import { llm, f32, GGML, Tensor } from '/core/llm.js';
 import * as op from '/core/ops.js';
 import { submit, copy, breathe } from '/core/gpu.js';
 
@@ -206,12 +206,15 @@ function buildVitRope(t, h, w) {
 function loadVitWeights(m) {
 	const ones64 = new Float32Array(VIT.headDim);
 	ones64.fill(1.0);
+	const regToks = m.floats('decoder.register_tokens'); // [1, 4, 2048]
+	const suffix = new Float32Array((1 + VIT.regs) * VIT.dim);
+	suffix.set(regToks.subarray(0, VIT.regs * VIT.dim), 0);
 	const g = {
 		pqcW: m.upload('post_quant_conv.weight', 'f32'),
 		pqcB: m.upload('post_quant_conv.bias', 'f32'),
 		xEmbW: m.upload('decoder.x_embedder.weight', 'f32'),
 		xEmbB: m.upload('decoder.x_embedder.bias', 'f32'),
-		regToks: m.floats('decoder.register_tokens'), // [1, 4, 2048]
+		suffix: upload(suffix),
 		normOutW: m.upload('decoder.norm_out.weight', 'f32'),
 		normOutB: m.upload('decoder.norm_out.bias', 'f32'),
 		projOutW: m.upload('decoder.proj_out.weight', 'f32'),
@@ -245,18 +248,65 @@ function loadVitWeights(m) {
 	return { g, blocks };
 }
 
-async function decodeSingleVitTile(vit, zTile, t, h, w) {
-	const D = VIT.dim, H = VIT.heads, hd = VIT.headDim, F = VIT.ffn;
-	const nPatches = t * h * w;
-	const seq = nPatches + 1 + VIT.regs;
-	const zRows = new Float32Array(nPatches * VIT.inC);
-	for (let c = 0; c < VIT.inC; c++) {
-		const cOff = c * nPatches;
-		for (let p = 0; p < nPatches; p++) zRows[p * VIT.inC + c] = zTile[cOff + p];
+export class MiniMaxVideoVAE {
+	constructor(path) {
+		this.path = path;
+		this.mean = null;
+		this.std = null;
+		this.vit = null;
+		this.enc = null;
 	}
-	const usePadded = false;
-	const a = {
-		zIn: upload(zRows),
+
+	ensureMeta(m) {
+		if (!this.mean) this.mean = m.floats('latents_mean');
+		if (!this.std) this.std = m.floats('latents_std');
+	}
+
+	ensureVit() {
+		if (!this.vit) {
+			const m = llm.open(this.path);
+			try {
+				this.ensureMeta(m);
+				this.vit = loadVitWeights(m);
+			} finally {
+				m.close();
+			}
+		}
+		return this.vit;
+	}
+
+	ensureEnc() {
+		if (!this.enc) {
+			const m = llm.open(this.path);
+			try {
+				this.ensureMeta(m);
+				this.enc = loadEncoderWeights(m);
+			} finally {
+				m.close();
+			}
+		}
+		return this.enc;
+	}
+
+	dispose() {
+		submit();
+		if (this.vit) {
+			disposeObj(this.vit);
+			this.vit = null;
+		}
+		if (this.enc) {
+			disposeObj(this.enc);
+			this.enc = null;
+		}
+	}
+}
+
+function createVitWork(maxT, maxH, maxW, usePadded) {
+	const D = VIT.dim, H = VIT.heads, hd = VIT.headDim, F = VIT.ffn;
+	const nPatches = maxT * maxH * maxW;
+	const seq = nPatches + 1 + VIT.regs;
+	return {
+		zIn: f32(nPatches * VIT.inC),
 		zMid: f32(nPatches * VIT.inC),
 		h: f32(seq * D),
 		x: f32(seq * D),
@@ -276,169 +326,122 @@ async function decodeSingleVitTile(vit, zTile, t, h, w) {
 		padV: usePadded ? f32(H * seq * 128) : f32(H * seq * hd),
 		padO: usePadded ? f32(H * seq * 128) : null,
 	};
-	const rope = buildVitRope(t, h, w);
-	try {
-		op.linearBiasRows(vit.g.pqcW, vit.g.pqcB, a.zIn, a.zMid, VIT.inC, VIT.inC, nPatches);
-		op.linearBiasRows(vit.g.xEmbW, vit.g.xEmbB, a.zMid, a.h, D, VIT.inC, nPatches);
-		// Append 4 register tokens + 1 zero token on GPU.
-		const suffix = new Float32Array((1 + VIT.regs) * D);
-		suffix.set(vit.g.regToks.subarray(0, VIT.regs * D), 0);
-		const sufT = upload(suffix);
-		copy(sufT, a.h, suffix.length * 4, 0, nPatches * D * 4);
-		submit();
-		sufT.dispose();
-
-		for (let i = 0; i < VIT.layers; i++) {
-			const b = vit.blocks[i];
-			op.rmsNorm(a.h, b.norm1, a.x, D, seq, VIT.eps);
-			op.convrot256(a.x, a.xRot, seq * (D / 256));
-			op.matmulInt8Rowwise(b.qkvW, b.qkvS, a.xRot, a.qkv, 3 * D, D, seq);
-			op.biasAdd(a.qkv, b.qkvB, seq * 3 * D, 3 * D);
-			op.deinterleaveQkv(a.qkv, a.q, a.k, a.v, seq, H, hd);
-			op.headNormSmall(a.q, vit.g.ones64, H, hd, seq, VIT.eps, true);
-			op.headNormSmall(a.k, vit.g.ones64, H, hd, seq, VIT.eps);
-			op.ropePartial(a.q, rope.cos, rope.sin, hd, VIT.rotDim, H, seq, true);
-			op.ropePartial(a.k, rope.cos, rope.sin, hd, VIT.rotDim, H, seq);
-			if (usePadded) {
-				op.attention64Padded(a.q, a.k, a.v, a.attnOut, { q: a.padQ, k: a.padK, v: a.padV, o: a.padO }, H, seq);
-			} else {
-				op.transposeHeads(a.q, a.padQ, seq, H, hd, 0, true);
-				op.transposeHeads(a.k, a.padK, seq, H, hd, 0, true);
-				op.transposeHeads(a.v, a.padV, seq, H, hd, 0);
-				op.flashAttention(a.padQ, a.padK, a.padV, a.attnOut, H, seq, hd);
-			}
-			op.convrot256(a.attnOut, a.xRot, seq * (D / 256));
-			op.matmulInt8Rowwise(b.outW, b.outS, a.xRot, a.outBuf, D, D, seq);
-			op.biasAdd(a.outBuf, b.outB, seq * D, D);
-			op.adalnSegGate(a.outBuf, b.scale1, a.h, 0, seq, D, 0);
-
-			op.rmsNorm(a.h, b.norm2, a.x, D, seq, VIT.eps);
-			op.convrot256(a.x, a.xRot, seq * (D / 256));
-			op.matmulInt8Rowwise(b.w1W, b.w1S, a.xRot, a.gate, F, D, seq, 0, true);
-			op.matmulInt8Rowwise(b.w1W, b.w1S, a.xRot, a.val, F, D, seq, F, false);
-			op.biasAdd(a.gate, b.w1bGate, seq * F, F);
-			op.biasAdd(a.val, b.w1bVal, seq * F, F);
-			op.siluMul(a.gate, a.val, seq * F);
-			op.convrot256(a.gate, a.ffnRot, seq * (F / 256));
-			op.matmulInt8Rowwise(b.w2W, b.w2S, a.ffnRot, a.outBuf, D, F, seq);
-			op.biasAdd(a.outBuf, b.w2B, seq * D, D);
-			op.adalnSegGate(a.outBuf, b.scale2, a.h, 0, seq, D, 0);
-			if ((i + 1) % 6 === 0) await breathe(true);
-		}
-		op.layerNormAffine(a.h, vit.g.normOutW, vit.g.normOutB, a.x, D, nPatches, VIT.eps);
-		op.linearBiasRows(vit.g.projOutW, vit.g.projOutB, a.x, a.patches, 3072, D, nPatches);
-		submit();
-		const pBytes = a.patches.buffer.readBytes();
-		const pF32 = new Float32Array(pBytes.buffer, pBytes.byteOffset, nPatches * 3072);
-
-		const oT = t * VIT.patchT, oH = h * VIT.patchH, oW = w * VIT.patchW;
-		const out = new Float32Array(3 * oT * oH * oW);
-		let row = 0;
-		for (let lt = 0; lt < t; lt++) {
-			for (let lh = 0; lh < h; lh++) {
-				for (let lw = 0; lw < w; lw++, row++) {
-					const rOff = row * 3072;
-					for (let c = 0; c < 3; c++) {
-						const cOff = c * 1024;
-						for (let pt = 0; pt < 4; pt++) {
-							const fIdx = lt * 4 + pt;
-							const ptOff = cOff + pt * 256;
-							for (let py = 0; py < 16; py++) {
-								const yIdx = lh * 16 + py;
-								const dstBase = ((c * oT + fIdx) * oH + yIdx) * oW + lw * 16;
-								const srcBase = rOff + ptOff + py * 16;
-								out.set(pF32.subarray(srcBase, srcBase + 16), dstBase);
-							}
-						}
-					}
-				}
-			}
-		}
-		return { data: out, T: oT, H: oH, W: oW };
-	} finally {
-		submit();
-		disposeObj(a);
-		disposeObj(rope);
-	}
 }
 
-async function tiledDecode(vit, z, t, h, w) {
+function getVitRope(ropeCache, t, h, w) {
+	const key = `${t}:${h}:${w}`;
+	let rope = ropeCache.get(key);
+	if (!rope) {
+		rope = buildVitRope(t, h, w);
+		ropeCache.set(key, rope);
+	}
+	return rope;
+}
+
+function runSingleVitTile(vit, a, ropeCache, zTile, t, h, w, usePadded) {
+	const D = VIT.dim, H = VIT.heads, hd = VIT.headDim, F = VIT.ffn;
+	const nPatches = t * h * w;
+	const seq = nPatches + 1 + VIT.regs;
+	const zRows = new Float32Array(nPatches * VIT.inC);
+	for (let c = 0; c < VIT.inC; c++) {
+		const cOff = c * nPatches;
+		for (let p = 0; p < nPatches; p++) zRows[p * VIT.inC + c] = zTile[cOff + p];
+	}
+	const rope = getVitRope(ropeCache, t, h, w);
+	a.zIn.buffer.write(zRows);
+	op.linearBiasRows(vit.g.pqcW, vit.g.pqcB, a.zIn, a.zMid, VIT.inC, VIT.inC, nPatches);
+	op.linearBiasRows(vit.g.xEmbW, vit.g.xEmbB, a.zMid, a.h, D, VIT.inC, nPatches);
+	copy(vit.g.suffix, a.h, (1 + VIT.regs) * D * 4, 0, nPatches * D * 4);
+
+	for (let i = 0; i < VIT.layers; i++) {
+		const b = vit.blocks[i];
+		op.rmsNorm(a.h, b.norm1, a.x, D, seq, VIT.eps);
+		op.convrot256(a.x, a.xRot, seq * (D / 256));
+		op.matmulInt8Rowwise(b.qkvW, b.qkvS, a.xRot, a.qkv, 3 * D, D, seq);
+		op.biasAdd(a.qkv, b.qkvB, seq * 3 * D, 3 * D);
+		op.deinterleaveQkv(a.qkv, a.q, a.k, a.v, seq, H, hd);
+		op.headNormSmall(a.q, vit.g.ones64, H, hd, seq, VIT.eps, true);
+		op.headNormSmall(a.k, vit.g.ones64, H, hd, seq, VIT.eps);
+		op.ropePartial(a.q, rope.cos, rope.sin, hd, VIT.rotDim, H, seq, true);
+		op.ropePartial(a.k, rope.cos, rope.sin, hd, VIT.rotDim, H, seq);
+		if (usePadded) {
+			op.attention64Padded(a.q, a.k, a.v, a.attnOut, { q: a.padQ, k: a.padK, v: a.padV, o: a.padO }, H, seq);
+		} else {
+			op.transposeHeads(a.q, a.padQ, seq, H, hd, 0, true);
+			op.transposeHeads(a.k, a.padK, seq, H, hd, 0, true);
+			op.transposeHeads(a.v, a.padV, seq, H, hd, 0);
+			op.flashAttention(a.padQ, a.padK, a.padV, a.attnOut, H, seq, hd);
+		}
+		op.convrot256(a.attnOut, a.xRot, seq * (D / 256));
+		op.matmulInt8Rowwise(b.outW, b.outS, a.xRot, a.outBuf, D, D, seq);
+		op.biasAdd(a.outBuf, b.outB, seq * D, D);
+		op.adalnSegGate(a.outBuf, b.scale1, a.h, 0, seq, D, 0);
+
+		op.rmsNorm(a.h, b.norm2, a.x, D, seq, VIT.eps);
+		op.convrot256(a.x, a.xRot, seq * (D / 256));
+		op.matmulInt8Rowwise(b.w1W, b.w1S, a.xRot, a.gate, F, D, seq, 0, true);
+		op.matmulInt8Rowwise(b.w1W, b.w1S, a.xRot, a.val, F, D, seq, F, false);
+		op.biasAdd(a.gate, b.w1bGate, seq * F, F);
+		op.biasAdd(a.val, b.w1bVal, seq * F, F);
+		op.siluMul(a.gate, a.val, seq * F);
+		op.convrot256(a.gate, a.ffnRot, seq * (F / 256));
+		op.matmulInt8Rowwise(b.w2W, b.w2S, a.ffnRot, a.outBuf, D, F, seq);
+		op.biasAdd(a.outBuf, b.w2B, seq * D, D);
+		op.adalnSegGate(a.outBuf, b.scale2, a.h, 0, seq, D, 0);
+	}
+	op.layerNormAffine(a.h, vit.g.normOutW, vit.g.normOutB, a.x, D, nPatches, VIT.eps);
+	op.linearBiasRows(vit.g.projOutW, vit.g.projOutB, a.x, a.patches, 3072, D, nPatches);
+}
+
+async function tiledDecodeGpu(vit, a, ropeCache, canvas, z, t, h, w, ys, xs, tails, usePadded) {
 	const height = h * VAE_RATIO, width = w * VAE_RATIO;
-	const oT = t * VAE_RATIO_T;
-	const ys = splitTiles(height), xs = splitTiles(width);
-	const canvas = new Float32Array(3 * oT * height * width);
-	let rowTails = [];
+	let prevRowTails = tails.rowA;
+	let nextRowTails = tails.rowB;
 	let outY = 0;
 	for (let i = 0; i < ys.idx.length; i++) {
 		const zi = ys.idx[i] / VAE_RATIO, zl = ys.len[i] / VAE_RATIO;
-		const newTails = [];
-		let leftTail = null;
+		const ovTop = i > 0 ? ys.overlaps[i - 1] : 0;
+		const ovBottom = i < ys.idx.length - 1 ? ys.overlaps[i] : 0;
+		const keepH = ys.len[i] - ovBottom;
+		let prevLeft = tails.leftA;
+		let nextLeft = tails.leftB;
 		let outX = 0;
-		let placedH = 0;
 		for (let j = 0; j < xs.idx.length; j++) {
 			const zj = xs.idx[j] / VAE_RATIO, zw = xs.len[j] / VAE_RATIO;
+			const ovLeft = j > 0 ? xs.overlaps[j - 1] : 0;
+			const ovRight = j < xs.idx.length - 1 ? xs.overlaps[j] : 0;
+			const keepW = xs.len[j] - ovRight;
 			const tileLat = slice4D(z, t, h, w, VIT.inC, 0, t, zi, zi + zl, zj, zj + zw);
-			let tile = await decodeSingleVitTile(vit, tileLat.data, t, zl, zw);
-			if (i < ys.idx.length - 1) {
-				newTails.push(slice4D(tile.data, tile.T, tile.H, tile.W, 3, 0, tile.T, tile.H - ys.overlaps[i], tile.H, 0, tile.W));
-			}
-			const nextLeft = j < xs.idx.length - 1
-				? slice4D(tile.data, tile.T, tile.H, tile.W, 3, 0, tile.T, 0, tile.H, tile.W - xs.overlaps[j], tile.W)
-				: null;
-			if (i > 0) tile = blend4D(rowTails[j].data, rowTails[j].T, rowTails[j].H, rowTails[j].W, tile.data, tile.T, tile.H, tile.W, 3, ys.overlaps[i - 1], 1);
-			if (j > 0) tile = blend4D(leftTail.data, leftTail.T, leftTail.H, leftTail.W, tile.data, tile.T, tile.H, tile.W, 3, xs.overlaps[j - 1], 2);
-			leftTail = nextLeft;
-			const keepH = i < ys.idx.length - 1 ? tile.H - ys.overlaps[i] : tile.H;
-			const keepW = j < xs.idx.length - 1 ? tile.W - xs.overlaps[j] : tile.W;
-			for (let c = 0; c < 3; c++) {
-				for (let f = 0; f < tile.T; f++) {
-					for (let y = 0; y < keepH; y++) {
-						const sOff = ((c * tile.T + f) * tile.H + y) * tile.W;
-						const dOff = ((c * oT + f) * height + (outY + y)) * width + outX;
-						canvas.set(tile.data.subarray(sOff, sOff + keepW), dOff);
-					}
-				}
-			}
-			placedH = keepH;
+			runSingleVitTile(vit, a, ropeCache, tileLat.data, t, zl, zw, usePadded);
+			op.vitUnpatchBlend(
+				a.patches,
+				ovTop > 0 ? prevRowTails[j] : tails.dummyPrevR,
+				ovLeft > 0 ? prevLeft : tails.dummyPrevL,
+				ovBottom > 0 ? nextRowTails[j] : tails.dummyNextR,
+				ovRight > 0 ? nextLeft : tails.dummyNextL,
+				canvas,
+				t, zl, zw, height, width, outY, outX,
+				ovTop, ovBottom, ovLeft, ovRight, keepH, keepW,
+			);
+			// Ensure a.zIn and a.patches finish before the next tile overwrites a.zIn.
+			submit();
+			const tmpL = prevLeft; prevLeft = nextLeft; nextLeft = tmpL;
 			outX += keepW;
+			await breathe(false);
 		}
-		rowTails = newTails;
-		outY += placedH;
+		const tmpR = prevRowTails; prevRowTails = nextRowTails; nextRowTails = tmpR;
+		outY += keepH;
 	}
-	return { data: canvas, T: oT, H: height, W: width };
-}
-
-function finalizePartInto(part, outRgb, outFloats, writePos, totalFrames, height, width) {
-	const copyFrames = Math.min(part.T, Math.max(0, totalFrames - writePos));
-	const hw = height * width;
-	for (let f = 0; f < copyFrames; f++) {
-		const dstFrame = writePos + f;
-		for (let p = 0; p < hw; p++) {
-			const r = Math.min(1, Math.max(0, part.data[(0 * part.T + f) * hw + p] * IMAGENET_STD[0] + IMAGENET_MEAN[0]));
-			const g = Math.min(1, Math.max(0, part.data[(1 * part.T + f) * hw + p] * IMAGENET_STD[1] + IMAGENET_MEAN[1]));
-			const b = Math.min(1, Math.max(0, part.data[(2 * part.T + f) * hw + p] * IMAGENET_STD[2] + IMAGENET_MEAN[2]));
-			const rgbOff = (dstFrame * hw + p) * 3;
-			outRgb[rgbOff] = Math.round(r * 255);
-			outRgb[rgbOff + 1] = Math.round(g * 255);
-			outRgb[rgbOff + 2] = Math.round(b * 255);
-			if (outFloats) {
-				outFloats[(0 * totalFrames + dstFrame) * hw + p] = r;
-				outFloats[(1 * totalFrames + dstFrame) * hw + p] = g;
-				outFloats[(2 * totalFrames + dstFrame) * hw + p] = b;
-			}
-		}
-	}
-	return writePos + copyFrames;
 }
 
 // Decode normalized video latents [24, latentT, latentH, latentW] -> { width, height, frames, fps: 24, rgb: Uint8Array, floats? }.
-export async function decodeVideoLatents(vaePath, latentF32, latentT, latentH, latentW, opts = {}) {
+export async function decodeVideoLatents(vaeOrPath, latentF32, latentT, latentH, latentW, opts = {}) {
 	const t0 = llm.now();
-	const m = llm.open(vaePath);
-	const mean = m.floats('latents_mean');
-	const std = m.floats('latents_std');
-	const vit = loadVitWeights(m);
-	m.close();
+	const owned = typeof vaeOrPath === 'string';
+	const vae = owned ? new MiniMaxVideoVAE(vaeOrPath) : vaeOrPath;
+	const vit = vae.ensureVit();
+	const mean = vae.mean;
+	const std = vae.std;
 
 	const height = latentH * VAE_RATIO, width = latentW * VAE_RATIO;
 	const spatial = latentT * latentH * latentW;
@@ -448,65 +451,138 @@ export async function decodeVideoLatents(vaePath, latentF32, latentT, latentH, l
 		for (let i = 0; i < spatial; i++) zNorm[off + i] = latentF32[off + i] * st + mn;
 	}
 
+	const ys = splitTiles(height), xs = splitTiles(width);
+	const maxZh = Math.max(...ys.len) / VAE_RATIO;
+	const maxZw = Math.max(...xs.len) / VAE_RATIO;
+	const maxT = latentT === 1 ? 1 : TOKENS_CHUNK_SIZE + TOKEN_OVERLAP;
+	const maxClipT = maxT * VAE_RATIO_T;
+	const maxTileH = maxZh * VAE_RATIO;
+	const maxTileW = maxZw * VAE_RATIO;
+	const maxOvY = ys.overlaps.length > 0 ? Math.max(...ys.overlaps) : 0;
+	const maxOvX = xs.overlaps.length > 0 ? Math.max(...xs.overlaps) : 0;
+	const usePadded = op.matrixCoresOn() && (three.compute.limits.maxSharedMemory ?? 0) >= 34000;
+
+	const { padTokens, numChunks } = latentT === 1 ? { padTokens: 0, numChunks: 1 } : decodeTemporalChunks(latentT);
+	const totalFrames = latentT === 1 ? 1 : decodeTemporalFramePlan(latentT + padTokens, numChunks, padTokens);
+
+	const a = createVitWork(maxT, maxZh, maxZw, usePadded);
+	const ropeCache = new Map();
+	const canvas = f32(3 * maxClipT * height * width);
+	const prevOverlap = f32(3 * FRAME_OVERLAP * height * width);
+	const dummyOverlap = f32(1);
+	const dummyFloats = opts.returnFloats ? null : f32(1);
+	const rgbGpu = new Tensor(three.compute.bytes(totalFrames * height * width * 3), GGML.U8, [totalFrames * height * width * 3]);
+	const floatsGpu = opts.returnFloats ? f32(3 * totalFrames * height * width) : null;
+	const tails = {
+		rowA: ys.overlaps.length > 0 ? xs.idx.map(() => f32(3 * maxClipT * maxOvY * maxTileW)) : [],
+		rowB: ys.overlaps.length > 0 ? xs.idx.map(() => f32(3 * maxClipT * maxOvY * maxTileW)) : [],
+		leftA: xs.overlaps.length > 0 ? f32(3 * maxClipT * maxTileH * maxOvX) : null,
+		leftB: xs.overlaps.length > 0 ? f32(3 * maxClipT * maxTileH * maxOvX) : null,
+		dummyPrevR: f32(1),
+		dummyPrevL: f32(1),
+		dummyNextR: f32(1),
+		dummyNextL: f32(1),
+	};
+
 	try {
 		if (latentT === 1) {
-			const clipDec = await tiledDecode(vit, zNorm, 1, latentH, latentW);
-			const last = slice4D(clipDec.data, clipDec.T, height, width, 3, clipDec.T - 1, clipDec.T, 0, height, 0, width);
-			const rgb = new Uint8Array(height * width * 3);
-			const floats = opts.returnFloats ? new Float32Array(3 * height * width) : null;
-			finalizePartInto(last, rgb, floats, 0, 1, height, width);
+			await tiledDecodeGpu(vit, a, ropeCache, canvas, zNorm, 1, latentH, latentW, ys, xs, tails, usePadded);
+			op.vitFinalizeFrames(canvas, dummyOverlap, rgbGpu, floatsGpu ?? dummyFloats,
+				height, width, 4, 3, 1, 0, 1, false, 0, !!opts.returnFloats);
+			submit();
+			const rgb = new Uint8Array(rgbGpu.buffer.readBytes());
+			let floats = null;
+			if (floatsGpu) {
+				const fb = floatsGpu.buffer.readBytes();
+				floats = new Float32Array(fb.buffer, fb.byteOffset, 3 * height * width);
+			}
 			return { width, height, frames: 1, fps: 24, rgb, ...(floats ? { floats } : {}) };
 		}
 
-		const { padTokens, numChunks } = decodeTemporalChunks(latentT);
-		const totalFrames = decodeTemporalFramePlan(latentT + padTokens, numChunks, padTokens);
 		const paddedT = latentT + padTokens;
 		const zPad = new Float32Array(VIT.inC * paddedT * latentH * latentW);
-		const hw = latentH * latentW;
+		const lhw = latentH * latentW;
 		for (let c = 0; c < VIT.inC; c++) {
-			const sOff = c * latentT * hw, dOff = c * paddedT * hw;
-			zPad.set(zNorm.subarray(sOff, sOff + latentT * hw), dOff);
-			const tailOff = sOff + (latentT - 1) * hw;
-			for (let k = 0; k < padTokens; k++) zPad.set(zNorm.subarray(tailOff, tailOff + hw), dOff + (latentT + k) * hw);
+			const sOff = c * latentT * lhw, dOff = c * paddedT * lhw;
+			zPad.set(zNorm.subarray(sOff, sOff + latentT * lhw), dOff);
+			const tailOff = sOff + (latentT - 1) * lhw;
+			for (let k = 0; k < padTokens; k++) zPad.set(zNorm.subarray(tailOff, tailOff + lhw), dOff + (latentT + k) * lhw);
 		}
 
-		const rgb = new Uint8Array(totalFrames * height * width * 3);
-		const floats = opts.returnFloats ? new Float32Array(3 * totalFrames * height * width) : null;
 		const chunkDec = TOKENS_CHUNK_SIZE * VAE_RATIO_T;
 		const splitCount = (TOKEN_DROP > 0 ? 1 : 0) + 1;
-		let decOverlap = null;
+		const hw = height * width;
+		let hasOverlap = false;
+		let prevOverlapLen = 0;
 		let writePos = 0;
 
 		for (let i = 0; i < numChunks; i++) {
 			const tStart = i * TOKENS_CHUNK_SIZE;
 			const tEnd = Math.min(tStart + TOKENS_CHUNK_SIZE + TOKEN_OVERLAP, paddedT);
 			const clipZ = slice4D(zPad, paddedT, latentH, latentW, VIT.inC, tStart, tEnd, 0, latentH, 0, latentW);
-			const clipDec = await tiledDecode(vit, clipZ.data, clipZ.T, latentH, latentW);
+			const clipT = clipZ.T * VAE_RATIO_T;
+			await tiledDecodeGpu(vit, a, ropeCache, canvas, clipZ.data, clipZ.T, latentH, latentW, ys, xs, tails, usePadded);
 			for (let j = 0; j < splitCount; j++) {
 				const fStart = j * chunkDec;
-				const fEnd = Math.min(fStart + chunkDec, clipDec.T);
-				if (fEnd - fStart <= FRAME_PRE_PADDING) continue;
-				let part = slice4D(clipDec.data, clipDec.T, height, width, 3, fStart + FRAME_PRE_PADDING, fEnd, 0, height, 0, width);
+				const fEnd = Math.min(fStart + chunkDec, clipT);
+				const partLen = fEnd - fStart - FRAME_PRE_PADDING;
+				if (partLen <= 0) continue;
+				const partStart = fStart + FRAME_PRE_PADDING;
 				if (j === 0) {
-					if (decOverlap) {
-						part = blend4D(decOverlap.data, decOverlap.T, decOverlap.H, decOverlap.W, part.data, part.T, part.H, part.W, 3, FRAME_OVERLAP, 0);
-						decOverlap = null;
+					const copyFrames = Math.min(partLen, Math.max(0, totalFrames - writePos));
+					if (copyFrames > 0) {
+						op.vitFinalizeFrames(canvas, prevOverlap, rgbGpu, floatsGpu ?? dummyFloats,
+							height, width, clipT, partStart, copyFrames, writePos, totalFrames,
+							hasOverlap, prevOverlapLen, !!opts.returnFloats);
+						writePos += copyFrames;
 					}
-					writePos = finalizePartInto(part, rgb, floats, writePos, totalFrames, height, width);
+					hasOverlap = false;
+					prevOverlapLen = 0;
 				} else {
-					decOverlap = part;
+					for (let c = 0; c < 3; c++) {
+						copy(canvas, prevOverlap, partLen * hw * 4, (c * clipT + partStart) * hw * 4, c * partLen * hw * 4);
+					}
+					hasOverlap = true;
+					prevOverlapLen = partLen;
 				}
 			}
-			if (i === numChunks - 1 && decOverlap) {
-				writePos = finalizePartInto(decOverlap, rgb, floats, writePos, totalFrames, height, width);
-				decOverlap = null;
+		}
+		if (hasOverlap) {
+			const copyFrames = Math.min(prevOverlapLen, Math.max(0, totalFrames - writePos));
+			if (copyFrames > 0) {
+				op.vitFinalizeFrames(prevOverlap, dummyOverlap, rgbGpu, floatsGpu ?? dummyFloats,
+					height, width, prevOverlapLen, 0, copyFrames, writePos, totalFrames,
+					false, 0, !!opts.returnFloats);
 			}
+		}
+		submit();
+		const rgb = new Uint8Array(rgbGpu.buffer.readBytes());
+		let floats = null;
+		if (floatsGpu) {
+			const fb = floatsGpu.buffer.readBytes();
+			floats = new Float32Array(fb.buffer, fb.byteOffset, 3 * totalFrames * height * width);
 		}
 		llm.print(`  [minimax/video_vae] decoded [${latentT}x${latentH}x${latentW}] -> ${totalFrames} frames ${width}x${height} in ${llm.since(t0)}`);
 		return { width, height, frames: totalFrames, fps: 24, rgb, ...(floats ? { floats } : {}) };
 	} finally {
 		submit();
-		disposeObj(vit);
+		disposeObj(a);
+		for (const r of ropeCache.values()) disposeObj(r);
+		canvas.dispose();
+		prevOverlap.dispose();
+		dummyOverlap.dispose();
+		if (dummyFloats) dummyFloats.dispose();
+		rgbGpu.dispose();
+		if (floatsGpu) floatsGpu.dispose();
+		for (const t of tails.rowA) t.dispose();
+		for (const t of tails.rowB) t.dispose();
+		if (tails.leftA) tails.leftA.dispose();
+		if (tails.leftB) tails.leftB.dispose();
+		tails.dummyPrevR.dispose();
+		tails.dummyPrevL.dispose();
+		tails.dummyNextR.dispose();
+		tails.dummyNextL.dispose();
+		if (owned) vae.dispose();
 	}
 }
 
@@ -631,7 +707,7 @@ function encodeSingleTile(enc, tileF32, H, W) {
 }
 
 // Encode a single RGB8/RGBA8 IMAGE -> normalized latent Float32Array [24, 1, H/16, W/16].
-export function encodeImageLatent(vaePath, img) {
+export function encodeImageLatent(vaeOrPath, img) {
 	const t0 = llm.now();
 	const H = img.height, W = img.width, ch = img.channels;
 	if (H % VAE_RATIO !== 0 || W % VAE_RATIO !== 0) {
@@ -646,11 +722,11 @@ export function encodeImageLatent(vaePath, img) {
 		normImg[2 * hw + i] = (img.pixels[o + (ch > 2 ? 2 : 0)] / 255.0 - IMAGENET_MEAN[2]) / IMAGENET_STD[2];
 	}
 
-	const m = llm.open(vaePath);
-	const mean = m.floats('latents_mean');
-	const std = m.floats('latents_std');
-	const enc = loadEncoderWeights(m);
-	m.close();
+	const owned = typeof vaeOrPath === 'string';
+	const vae = owned ? new MiniMaxVideoVAE(vaeOrPath) : vaeOrPath;
+	const enc = vae.ensureEnc();
+	const mean = vae.mean;
+	const std = vae.std;
 
 	const lH = H / VAE_RATIO, lW = W / VAE_RATIO;
 	const momentsCanvas = new Float32Array(48 * lH * lW);
@@ -697,6 +773,6 @@ export function encodeImageLatent(vaePath, img) {
 		llm.print(`  [minimax/video_vae] encoded ${W}x${H} -> [24, 1, ${lH}, ${lW}] in ${llm.since(t0)}`);
 		return { data: z, t: 1, h: lH, w: lW };
 	} finally {
-		disposeObj(enc);
+		if (owned) vae.dispose();
 	}
 }

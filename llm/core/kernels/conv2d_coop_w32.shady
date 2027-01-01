@@ -1,0 +1,142 @@
+// Stride-1 convolution (3x3 pad 1, 1x1 pad 0) on wave32 matrix cores.
+// Port of conv2d_coop.shady: 128 pixels x 128 output channels per workgroup,
+// 8 subgroups of 32 threads in 4x2 layout (2x4 16x16 tiles per subgroup).
+// Same bindings and push block as conv2d. Dispatch: ceil(h*w/128) * ceil(out_c/128).
+float4 weight[];
+float bias[];
+float input_[];
+float output[];
+struct Push @pushconstant {
+    uint in_c; uint out_c; uint in_h; uint in_w; uint kh; uint kw;
+    uint stride; uint pad; uint groups; uint out_h; uint out_w; uint has_bias;
+}
+Push pc;
+shared half As[5120];     // [128 pixels][40]: 32 channels + 8 pad
+shared half Bs[4352];     // [32 channels][136]: 128 outputs + 8 pad
+shared float Cs[2048];    // [8 subgroups][16][16]
+struct ComputeIn { uint3 gid @builtin(workgroup_id); uint3 lid @builtin(local_invocation_id); }
+
+fn void main(ComputeIn input) @compute @threads(256, 1, 1) @subgroup_size(32)
+{
+    uint gi = input.lid.x;
+    uint sg = gi / 32u;
+    uint lane = gi % 32u;
+    uint H = pc.in_h;
+    uint W = pc.in_w;
+    uint hw = H * W;
+    uint tiles_n = (pc.out_c + 127u) / 128u;
+    uint p_base = (input.gid.x / tiles_n) * 128u;
+    uint oc_base = (input.gid.x % tiles_n) * 128u;
+    uint sm = (sg / 2u) * 32u;
+    uint sn = (sg % 2u) * 64u;
+    uint out4 = pc.out_c / 4u;
+
+    uint a_m = gi % 128u;
+    uint a_c0 = (gi / 128u) * 16u;
+    uint p = p_base + a_m;
+    int py = int(p / W);
+    int px = int(p % W);
+    bool p_live = p < hw;
+    coopmat<float, 16, 16, subgroup, accumulator> c00;
+    coopmat<float, 16, 16, subgroup, accumulator> c01;
+    coopmat<float, 16, 16, subgroup, accumulator> c02;
+    coopmat<float, 16, 16, subgroup, accumulator> c03;
+    coopmat<float, 16, 16, subgroup, accumulator> c10;
+    coopmat<float, 16, 16, subgroup, accumulator> c11;
+    coopmat<float, 16, 16, subgroup, accumulator> c12;
+    coopmat<float, 16, 16, subgroup, accumulator> c13;
+    coopmat<half, 16, 16, subgroup, a> a0;
+    coopmat<half, 16, 16, subgroup, a> a1;
+    coopmat<half, 16, 16, subgroup, b> b0;
+    coopmat<half, 16, 16, subgroup, b> b1;
+    coopmat<half, 16, 16, subgroup, b> b2;
+    coopmat<half, 16, 16, subgroup, b> b3;
+
+    for (uint i = lane; i < 256u; i += 32u) { Cs[sg * 256u + i] = 0.0; }
+    barrier;
+    coop_load(c00, &Cs[sg * 256u], 16u);
+    coop_load(c01, &Cs[sg * 256u], 16u);
+    coop_load(c02, &Cs[sg * 256u], 16u);
+    coop_load(c03, &Cs[sg * 256u], 16u);
+    coop_load(c10, &Cs[sg * 256u], 16u);
+    coop_load(c11, &Cs[sg * 256u], 16u);
+    coop_load(c12, &Cs[sg * 256u], 16u);
+    coop_load(c13, &Cs[sg * 256u], 16u);
+
+    uint taps = pc.kh * pc.kw;
+    int pad = int(pc.pad % 65536u);
+    bool reflect = pc.pad >= 65536u;
+    for (uint tap = 0u; tap < taps; tap++) {
+        int sy = py + int(tap / pc.kw) - pad;
+        int sx = px + int(tap % pc.kw) - pad;
+        if (reflect) {
+            sy = sy < 0 ? -sy : (sy >= int(H) ? 2 * int(H) - 2 - sy : sy);
+            sx = sx < 0 ? -sx : (sx >= int(W) ? 2 * int(W) - 2 - sx : sx);
+        }
+        bool inside = p_live && sy >= 0 && sy < int(H) && sx >= 0 && sx < int(W);
+        uint src = inside ? uint(sy) * W + uint(sx) : 0u;
+        for (uint ic0 = 0u; ic0 < pc.in_c; ic0 += 32u) {
+            for (uint c = 0u; c < 16u; c++) {
+                float v = 0.0;
+                if (inside && ic0 + a_c0 + c < pc.in_c) v = input_[(ic0 + a_c0 + c) * hw + src];
+                As[a_m * 40u + a_c0 + c] = half(v);
+            }
+            for (uint i = 0u; i < 4u; i++) {
+                uint flat = gi + i * 256u;
+                uint kk = flat / 32u;
+                uint n4 = flat % 32u;
+                uint n = oc_base + n4 * 4u;
+                float4 wv = float4(0.0);
+                if (n < pc.out_c && ic0 + kk < pc.in_c) wv = weight[(tap * pc.in_c + ic0 + kk) * out4 + n / 4u];
+                uint at = kk * 136u + n4 * 4u;
+                Bs[at] = half(wv.x);
+                Bs[at + 1u] = half(wv.y);
+                Bs[at + 2u] = half(wv.z);
+                Bs[at + 3u] = half(wv.w);
+            }
+            barrier;
+            for (uint kk = 0u; kk < 32u; kk += 16u) {
+                coop_load(a0, &As[(sm + 0u) * 40u + kk], 40u);
+                coop_load(a1, &As[(sm + 16u) * 40u + kk], 40u);
+                coop_load(b0, &Bs[kk * 136u + sn + 0u], 136u);
+                coop_load(b1, &Bs[kk * 136u + sn + 16u], 136u);
+                coop_load(b2, &Bs[kk * 136u + sn + 32u], 136u);
+                coop_load(b3, &Bs[kk * 136u + sn + 48u], 136u);
+                coop_muladd(a0, b0, c00, c00);
+                coop_muladd(a0, b1, c01, c01);
+                coop_muladd(a0, b2, c02, c02);
+                coop_muladd(a0, b3, c03, c03);
+                coop_muladd(a1, b0, c10, c10);
+                coop_muladd(a1, b1, c11, c11);
+                coop_muladd(a1, b2, c12, c12);
+                coop_muladd(a1, b3, c13, c13);
+            }
+            barrier;
+        }
+    }
+
+    uint m0 = p_base + sm;
+    uint n0 = oc_base + sn;
+    coop_store(&Cs[sg * 256u], c00, 16u); barrier; flush(sg, lane, m0 + 0u, n0 + 0u, hw); barrier;
+    coop_store(&Cs[sg * 256u], c01, 16u); barrier; flush(sg, lane, m0 + 0u, n0 + 16u, hw); barrier;
+    coop_store(&Cs[sg * 256u], c02, 16u); barrier; flush(sg, lane, m0 + 0u, n0 + 32u, hw); barrier;
+    coop_store(&Cs[sg * 256u], c03, 16u); barrier; flush(sg, lane, m0 + 0u, n0 + 48u, hw); barrier;
+    coop_store(&Cs[sg * 256u], c10, 16u); barrier; flush(sg, lane, m0 + 16u, n0 + 0u, hw); barrier;
+    coop_store(&Cs[sg * 256u], c11, 16u); barrier; flush(sg, lane, m0 + 16u, n0 + 16u, hw); barrier;
+    coop_store(&Cs[sg * 256u], c12, 16u); barrier; flush(sg, lane, m0 + 16u, n0 + 32u, hw); barrier;
+    coop_store(&Cs[sg * 256u], c13, 16u); barrier; flush(sg, lane, m0 + 16u, n0 + 48u, hw); barrier;
+}
+
+fn void flush(uint sg, uint lane, uint m0, uint n0, uint hw)
+{
+    for (uint i = lane; i < 256u; i += 32u) {
+        uint m = i % 16u;
+        uint n = i / 16u;
+        uint gm = m0 + m;
+        uint gn = n0 + n;
+        if (gm < hw && gn < pc.out_c) {
+            float b = pc.has_bias != 0u ? bias[gn] : 0.0;
+            output[gn * hw + gm] = Cs[sg * 256u + m * 16u + n] + b;
+        }
+    }
+}

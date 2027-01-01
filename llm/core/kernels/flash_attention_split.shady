@@ -44,7 +44,7 @@ shared float red[256];
 shared float row_a[128];
 shared float row_inv[128];
 shared uint row_lim[128];
-shared uint flag[1];
+shared uint flag[4]; // 16-byte aligned so following shared arrays stay coopmat-aligned on NVIDIA
 struct ComputeIn { uint3 gid @builtin(workgroup_id); uint3 lid @builtin(local_invocation_id); }
 
 // Key j's float4 d4 of K (or V, `value`), zero past the end. Both sources are

@@ -1,0 +1,373 @@
+// Flash attention on wave32 matrix cores, head_dim 128, sized to fit in
+// NVIDIA Vulkan's 48 KB maxComputeSharedMemorySize (33,540 bytes used).
+//
+// Same bindings and push constants as flash_attention_split.shady, reduced from
+// 8 subgroups (128 Q rows) to 4 subgroups (64 Q rows) over 32-key tiles.
+// Dispatch: (ceil(q_len/64), heads).
+float4 q[];
+float4 k1[];
+float4 v1[];
+float4 k2[];
+float4 v2[];
+uint limits[];
+float output[];
+struct Push @pushconstant { uint n_heads; uint q_len; uint l1; uint l2; float scale; uint use_limit; uint stride1; uint skip_at; uint skip_len; }
+Push pc;
+shared half kv[8960];       // Q [64][128] (8192) before loop; K [32][136] (4352) + Vt [128][36] (4608) in loop
+shared float sw[2176];      // per subgroup 544: S column-major [32 keys][17], or O staging [16][32]
+shared half pw[2304];       // per subgroup [16][36]: P
+shared float zeros[256];
+shared float red[128];
+shared float row_a[64];
+shared float row_inv[64];
+shared uint row_lim[64];
+shared uint flag[4]; // 16-byte aligned so following shared arrays stay coopmat-aligned on NVIDIA
+struct ComputeIn { uint3 gid @builtin(workgroup_id); uint3 lid @builtin(local_invocation_id); }
+
+fn float4 fetch(bool value, uint head, uint j, uint d4)
+{
+    uint l1 = pc.l1;
+    uint l2 = pc.l2;
+    uint s1 = pc.stride1;
+    uint j1 = j < pc.skip_at ? j : j + pc.skip_len;
+    uint i1 = (head * s1 + min(j1, max(s1, 1u) - 1u)) * 32u + d4;
+    uint i2 = (head * l2 + min(j - min(j, l1), l2 - 1u)) * 32u + d4;
+    float4 a = value ? v1[i1] : k1[i1];
+    float4 b = value ? v2[i2] : k2[i2];
+    b = j < l1 + l2 ? b : float4(0.0);
+    return j < l1 ? a : b;
+}
+
+fn void store_k(uint ka, float4 rk)
+{
+    kv[ka + 0u] = half(rk.x);
+    kv[ka + 1u] = half(rk.y);
+    kv[ka + 2u] = half(rk.z);
+    kv[ka + 3u] = half(rk.w);
+}
+
+fn void store_v(uint va, float4 rv)
+{
+    kv[va + 0u] = half(rv.x);
+    kv[va + 36u] = half(rv.y);
+    kv[va + 72u] = half(rv.z);
+    kv[va + 108u] = half(rv.w);
+}
+
+fn void main(ComputeIn input) @compute @threads(128, 1, 1) @subgroup_size(32)
+{
+    uint gi = input.lid.x;
+    uint sg = gi / 32u;
+    uint lane = gi % 32u;
+    uint head = input.gid.y;
+    uint q0 = input.gid.x * 64u;
+    uint S = pc.q_len;
+    uint total = pc.l1 + pc.l2;
+    uint base4 = head * S * 32u;
+    uint r = lane % 16u;
+    uint hk = (lane / 16u) * 16u;
+    uint row = sg * 16u + r;
+    uint sb = sg * 544u + (lane / 16u) * 272u + r;
+    uint ob = sg * 544u;
+
+    zeros[gi] = 0.0;
+    zeros[gi + 128u] = 0.0;
+    if (gi < 64u) {
+        row_lim[gi] = (pc.use_limit != 0u && q0 + gi < S) ? min(limits[q0 + gi], total) : total;
+    }
+    coopmat<half, 16, 16, subgroup, a> qa0;
+    coopmat<half, 16, 16, subgroup, a> qa1;
+    coopmat<half, 16, 16, subgroup, a> qa2;
+    coopmat<half, 16, 16, subgroup, a> qa3;
+    coopmat<half, 16, 16, subgroup, a> qa4;
+    coopmat<half, 16, 16, subgroup, a> qa5;
+    coopmat<half, 16, 16, subgroup, a> qa6;
+    coopmat<half, 16, 16, subgroup, a> qa7;
+    for (uint i = 0u; i < 16u; i++) {
+        uint flat = gi + i * 128u;
+        uint m = flat / 32u;
+        uint d4 = flat % 32u;
+        float4 val = float4(0.0);
+        if (q0 + m < S) val = q[base4 + (q0 + m) * 32u + d4];
+        uint at = m * 128u + d4 * 4u;
+        kv[at] = half(val.x);
+        kv[at + 1u] = half(val.y);
+        kv[at + 2u] = half(val.z);
+        kv[at + 3u] = half(val.w);
+    }
+    barrier;
+    uint qat = sg * 2048u;
+    coop_load(qa0, &kv[qat + 0u], 128u);
+    coop_load(qa1, &kv[qat + 16u], 128u);
+    coop_load(qa2, &kv[qat + 32u], 128u);
+    coop_load(qa3, &kv[qat + 48u], 128u);
+    coop_load(qa4, &kv[qat + 64u], 128u);
+    coop_load(qa5, &kv[qat + 80u], 128u);
+    coop_load(qa6, &kv[qat + 96u], 128u);
+    coop_load(qa7, &kv[qat + 112u], 128u);
+    barrier;
+    coopmat<float, 16, 16, subgroup, accumulator> o0;
+    coop_load(o0, &zeros[0], 16u);
+    coopmat<float, 16, 16, subgroup, accumulator> o1;
+    coop_load(o1, &zeros[0], 16u);
+    coopmat<float, 16, 16, subgroup, accumulator> o2;
+    coop_load(o2, &zeros[0], 16u);
+    coopmat<float, 16, 16, subgroup, accumulator> o3;
+    coop_load(o3, &zeros[0], 16u);
+    coopmat<float, 16, 16, subgroup, accumulator> o4;
+    coop_load(o4, &zeros[0], 16u);
+    coopmat<float, 16, 16, subgroup, accumulator> o5;
+    coop_load(o5, &zeros[0], 16u);
+    coopmat<float, 16, 16, subgroup, accumulator> o6;
+    coop_load(o6, &zeros[0], 16u);
+    coopmat<float, 16, 16, subgroup, accumulator> o7;
+    coop_load(o7, &zeros[0], 16u);
+    coopmat<float, 16, 16, subgroup, accumulator> s0;
+    coopmat<float, 16, 16, subgroup, accumulator> s1;
+    coopmat<half, 16, 16, subgroup, b> kb0;
+    coopmat<half, 16, 16, subgroup, b> kb1;
+    coopmat<half, 16, 16, subgroup, a> pa0;
+    coopmat<half, 16, 16, subgroup, a> pa1;
+    coopmat<half, 16, 16, subgroup, b> vb;
+
+    uint tiles = (row_lim[min(q0 + 63u, S - 1u) - q0] + 31u) / 32u;
+
+    uint lk = lane / 4u;
+    uint d4 = lane % 4u;
+    uint kofs = sg * 8u;
+    float m_run = -1.0e30;
+    float l_run = 0.0;
+    float4 rk0 = fetch(false, head, kofs + lk, d4);
+    float4 rk1 = fetch(false, head, kofs + lk, d4 + 4u);
+    float4 rk2 = fetch(false, head, kofs + lk, d4 + 8u);
+    float4 rk3 = fetch(false, head, kofs + lk, d4 + 12u);
+    float4 rk4 = fetch(false, head, kofs + lk, d4 + 16u);
+    float4 rk5 = fetch(false, head, kofs + lk, d4 + 20u);
+    float4 rk6 = fetch(false, head, kofs + lk, d4 + 24u);
+    float4 rk7 = fetch(false, head, kofs + lk, d4 + 28u);
+    float4 rv0 = fetch(true, head, kofs + lk, d4);
+    float4 rv1 = fetch(true, head, kofs + lk, d4 + 4u);
+    float4 rv2 = fetch(true, head, kofs + lk, d4 + 8u);
+    float4 rv3 = fetch(true, head, kofs + lk, d4 + 12u);
+    float4 rv4 = fetch(true, head, kofs + lk, d4 + 16u);
+    float4 rv5 = fetch(true, head, kofs + lk, d4 + 20u);
+    float4 rv6 = fetch(true, head, kofs + lk, d4 + 24u);
+    float4 rv7 = fetch(true, head, kofs + lk, d4 + 28u);
+
+    for (uint t = 0u; t < tiles; t++) {
+        uint key0 = t * 32u;
+        uint ka = (kofs + lk) * 136u + d4 * 4u;
+        store_k(ka + 0u, rk0);
+        store_k(ka + 16u, rk1);
+        store_k(ka + 32u, rk2);
+        store_k(ka + 48u, rk3);
+        store_k(ka + 64u, rk4);
+        store_k(ka + 80u, rk5);
+        store_k(ka + 96u, rk6);
+        store_k(ka + 112u, rk7);
+        uint va = 4352u + d4 * 144u + kofs + lk;
+        store_v(va + 0u, rv0);
+        store_v(va + 576u, rv1);
+        store_v(va + 1152u, rv2);
+        store_v(va + 1728u, rv3);
+        store_v(va + 2304u, rv4);
+        store_v(va + 2880u, rv5);
+        store_v(va + 3456u, rv6);
+        store_v(va + 4032u, rv7);
+        if (gi == 0u) flag[0] = 0u;
+        barrier;
+
+        {
+            uint nk = key0 + 32u;
+            rk0 = fetch(false, head, nk + kofs + lk, d4);
+            rk1 = fetch(false, head, nk + kofs + lk, d4 + 4u);
+            rk2 = fetch(false, head, nk + kofs + lk, d4 + 8u);
+            rk3 = fetch(false, head, nk + kofs + lk, d4 + 12u);
+            rk4 = fetch(false, head, nk + kofs + lk, d4 + 16u);
+            rk5 = fetch(false, head, nk + kofs + lk, d4 + 20u);
+            rk6 = fetch(false, head, nk + kofs + lk, d4 + 24u);
+            rk7 = fetch(false, head, nk + kofs + lk, d4 + 28u);
+            rv0 = fetch(true, head, nk + kofs + lk, d4);
+            rv1 = fetch(true, head, nk + kofs + lk, d4 + 4u);
+            rv2 = fetch(true, head, nk + kofs + lk, d4 + 8u);
+            rv3 = fetch(true, head, nk + kofs + lk, d4 + 12u);
+            rv4 = fetch(true, head, nk + kofs + lk, d4 + 16u);
+            rv5 = fetch(true, head, nk + kofs + lk, d4 + 20u);
+            rv6 = fetch(true, head, nk + kofs + lk, d4 + 24u);
+            rv7 = fetch(true, head, nk + kofs + lk, d4 + 28u);
+        }
+
+        coop_load(s0, &zeros[0], 16u);
+        coop_load(s1, &zeros[0], 16u);
+        coop_load(kb0, &kv[0u], 136u, column_major);
+        coop_load(kb1, &kv[2176u], 136u, column_major);
+        coop_muladd(qa0, kb0, s0, s0);
+        coop_muladd(qa0, kb1, s1, s1);
+        coop_load(kb0, &kv[16u], 136u, column_major);
+        coop_load(kb1, &kv[2192u], 136u, column_major);
+        coop_muladd(qa1, kb0, s0, s0);
+        coop_muladd(qa1, kb1, s1, s1);
+        coop_load(kb0, &kv[32u], 136u, column_major);
+        coop_load(kb1, &kv[2208u], 136u, column_major);
+        coop_muladd(qa2, kb0, s0, s0);
+        coop_muladd(qa2, kb1, s1, s1);
+        coop_load(kb0, &kv[48u], 136u, column_major);
+        coop_load(kb1, &kv[2224u], 136u, column_major);
+        coop_muladd(qa3, kb0, s0, s0);
+        coop_muladd(qa3, kb1, s1, s1);
+        coop_load(kb0, &kv[64u], 136u, column_major);
+        coop_load(kb1, &kv[2240u], 136u, column_major);
+        coop_muladd(qa4, kb0, s0, s0);
+        coop_muladd(qa4, kb1, s1, s1);
+        coop_load(kb0, &kv[80u], 136u, column_major);
+        coop_load(kb1, &kv[2256u], 136u, column_major);
+        coop_muladd(qa5, kb0, s0, s0);
+        coop_muladd(qa5, kb1, s1, s1);
+        coop_load(kb0, &kv[96u], 136u, column_major);
+        coop_load(kb1, &kv[2272u], 136u, column_major);
+        coop_muladd(qa6, kb0, s0, s0);
+        coop_muladd(qa6, kb1, s1, s1);
+        coop_load(kb0, &kv[112u], 136u, column_major);
+        coop_load(kb1, &kv[2288u], 136u, column_major);
+        coop_muladd(qa7, kb0, s0, s0);
+        coop_muladd(qa7, kb1, s1, s1);
+        coop_store(&sw[ob], s0, 17u, column_major);
+        coop_store(&sw[ob + 272u], s1, 17u, column_major);
+        barrier;
+
+        uint lim = row_lim[row];
+        float tmax = -1.0e30;
+        for (uint c = 0u; c < 16u; c++) {
+            if (key0 + hk + c < lim) tmax = max(tmax, sw[sb + c * 17u]);
+        }
+        red[gi] = tmax;
+        barrier;
+        float mt = max(tmax, red[gi ^ 16u]) * pc.scale;
+        float alpha = 1.0;
+        if (mt > m_run + 8.0) {
+            alpha = exp(m_run - mt);
+            m_run = mt;
+            flag[0] = 1u;
+        }
+        if (lane < 16u) row_a[row] = alpha;
+        float psum = 0.0;
+        for (uint c = 0u; c < 16u; c++) {
+            float p = 0.0;
+            if (key0 + hk + c < lim) p = exp(sw[sb + c * 17u] * pc.scale - m_run);
+            pw[sg * 576u + r * 36u + hk + c] = half(p);
+            psum += p;
+        }
+        l_run = l_run * alpha + psum;
+        barrier;
+
+        if (flag[0] != 0u) {
+            coop_store(&sw[ob], o0, 32u);
+            coop_store(&sw[ob + 16u], o1, 32u);
+            barrier;
+            for (uint i = 0u; i < 16u; i++) { sw[ob + i * 32u + lane] *= row_a[sg * 16u + i]; }
+            barrier;
+            coop_load(o0, &sw[ob], 32u);
+            coop_load(o1, &sw[ob + 16u], 32u);
+            barrier;
+            coop_store(&sw[ob], o2, 32u);
+            coop_store(&sw[ob + 16u], o3, 32u);
+            barrier;
+            for (uint i = 0u; i < 16u; i++) { sw[ob + i * 32u + lane] *= row_a[sg * 16u + i]; }
+            barrier;
+            coop_load(o2, &sw[ob], 32u);
+            coop_load(o3, &sw[ob + 16u], 32u);
+            barrier;
+            coop_store(&sw[ob], o4, 32u);
+            coop_store(&sw[ob + 16u], o5, 32u);
+            barrier;
+            for (uint i = 0u; i < 16u; i++) { sw[ob + i * 32u + lane] *= row_a[sg * 16u + i]; }
+            barrier;
+            coop_load(o4, &sw[ob], 32u);
+            coop_load(o5, &sw[ob + 16u], 32u);
+            barrier;
+            coop_store(&sw[ob], o6, 32u);
+            coop_store(&sw[ob + 16u], o7, 32u);
+            barrier;
+            for (uint i = 0u; i < 16u; i++) { sw[ob + i * 32u + lane] *= row_a[sg * 16u + i]; }
+            barrier;
+            coop_load(o6, &sw[ob], 32u);
+            coop_load(o7, &sw[ob + 16u], 32u);
+            barrier;
+        }
+
+        coop_load(pa0, &pw[sg * 576u], 36u);
+        coop_load(pa1, &pw[sg * 576u + 16u], 36u);
+        coop_load(vb, &kv[4352u], 36u, column_major);
+        coop_muladd(pa0, vb, o0, o0);
+        coop_load(vb, &kv[4368u], 36u, column_major);
+        coop_muladd(pa1, vb, o0, o0);
+        coop_load(vb, &kv[4928u], 36u, column_major);
+        coop_muladd(pa0, vb, o1, o1);
+        coop_load(vb, &kv[4944u], 36u, column_major);
+        coop_muladd(pa1, vb, o1, o1);
+        coop_load(vb, &kv[5504u], 36u, column_major);
+        coop_muladd(pa0, vb, o2, o2);
+        coop_load(vb, &kv[5520u], 36u, column_major);
+        coop_muladd(pa1, vb, o2, o2);
+        coop_load(vb, &kv[6080u], 36u, column_major);
+        coop_muladd(pa0, vb, o3, o3);
+        coop_load(vb, &kv[6096u], 36u, column_major);
+        coop_muladd(pa1, vb, o3, o3);
+        coop_load(vb, &kv[6656u], 36u, column_major);
+        coop_muladd(pa0, vb, o4, o4);
+        coop_load(vb, &kv[6672u], 36u, column_major);
+        coop_muladd(pa1, vb, o4, o4);
+        coop_load(vb, &kv[7232u], 36u, column_major);
+        coop_muladd(pa0, vb, o5, o5);
+        coop_load(vb, &kv[7248u], 36u, column_major);
+        coop_muladd(pa1, vb, o5, o5);
+        coop_load(vb, &kv[7808u], 36u, column_major);
+        coop_muladd(pa0, vb, o6, o6);
+        coop_load(vb, &kv[7824u], 36u, column_major);
+        coop_muladd(pa1, vb, o6, o6);
+        coop_load(vb, &kv[8384u], 36u, column_major);
+        coop_muladd(pa0, vb, o7, o7);
+        coop_load(vb, &kv[8400u], 36u, column_major);
+        coop_muladd(pa1, vb, o7, o7);
+        barrier;
+    }
+
+    red[gi] = l_run;
+    barrier;
+    if (lane < 16u) {
+        float l = l_run + red[gi ^ 16u];
+        row_inv[row] = l > 0.0 ? 1.0 / l : 0.0;
+    }
+    coop_store(&sw[ob], o0, 32u);
+    coop_store(&sw[ob + 16u], o1, 32u);
+    barrier;
+    for (uint i = 0u; i < 16u; i++) {
+        uint qrow = q0 + sg * 16u + i;
+        if (qrow < S) output[qrow * pc.n_heads * 128u + head * 128u + 0u + lane] = sw[ob + i * 32u + lane] * row_inv[sg * 16u + i];
+    }
+    barrier;
+    coop_store(&sw[ob], o2, 32u);
+    coop_store(&sw[ob + 16u], o3, 32u);
+    barrier;
+    for (uint i = 0u; i < 16u; i++) {
+        uint qrow = q0 + sg * 16u + i;
+        if (qrow < S) output[qrow * pc.n_heads * 128u + head * 128u + 32u + lane] = sw[ob + i * 32u + lane] * row_inv[sg * 16u + i];
+    }
+    barrier;
+    coop_store(&sw[ob], o4, 32u);
+    coop_store(&sw[ob + 16u], o5, 32u);
+    barrier;
+    for (uint i = 0u; i < 16u; i++) {
+        uint qrow = q0 + sg * 16u + i;
+        if (qrow < S) output[qrow * pc.n_heads * 128u + head * 128u + 64u + lane] = sw[ob + i * 32u + lane] * row_inv[sg * 16u + i];
+    }
+    barrier;
+    coop_store(&sw[ob], o6, 32u);
+    coop_store(&sw[ob + 16u], o7, 32u);
+    barrier;
+    for (uint i = 0u; i < 16u; i++) {
+        uint qrow = q0 + sg * 16u + i;
+        if (qrow < S) output[qrow * pc.n_heads * 128u + head * 128u + 96u + lane] = sw[ob + i * 32u + lane] * row_inv[sg * 16u + i];
+    }
+    barrier;
+}
